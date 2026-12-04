@@ -1,4 +1,5 @@
 import { supabase } from './supabase.js';
+import { buscarTodos, emBlocos } from './buscarTodos.js';
 
 // Extraída de routes/tags.routes.js pra ser reaproveitada por qualquer lugar
 // que aplique uma tag `permite_disparo: false` em massa -- além da atribuição
@@ -14,19 +15,24 @@ import { supabase } from './supabase.js';
 export async function cancelarItensPendentesDosClientes(clienteIds, usuarioId) {
   if (!clienteIds || !clienteIds.length) return;
 
-  const { data: envios } = await supabase
-    .from('envios')
-    .select('id')
-    .eq('usuario_id', usuarioId)
-    .not('status', 'in', '(concluido,cancelado)');
+  // Acha os itens pendentes pelo join com envios (dono + lote ainda aberto) e cancela por id -- tudo em blocos de 100
+  // (antes: ids de todos os lotes abertos + de todos os clientes numa só URL).
+  const { data: itens, error } = await emBlocos(clienteIds, (bloco) =>
+    buscarTodos(() =>
+      supabase
+        .from('envio_itens')
+        .select('id, envios!inner(usuario_id, status)')
+        .eq('envios.usuario_id', usuarioId)
+        .not('envios.status', 'in', '(concluido,cancelado)')
+        .in('cliente_id', bloco)
+        .eq('status', 'pendente')
+        .order('id'),
+    ),
+  );
+  if (error || !itens?.length) return;
 
-  const envioIds = (envios || []).map((e) => e.id);
-  if (!envioIds.length) return;
-
-  await supabase
-    .from('envio_itens')
-    .update({ status: 'cancelado' })
-    .in('envio_id', envioIds)
-    .in('cliente_id', clienteIds)
-    .eq('status', 'pendente');
+  await emBlocos(
+    itens.map((i) => i.id),
+    (bloco) => supabase.from('envio_itens').update({ status: 'cancelado' }).in('id', bloco).eq('status', 'pendente'),
+  );
 }

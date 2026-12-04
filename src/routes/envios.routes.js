@@ -21,7 +21,7 @@ import {
 import { normalizarTelefone } from '../lib/telefone.js';
 import { escaparFiltroPostgrest } from '../lib/filtros.js';
 import { STATUS_BLOQUEIA_DISPARO } from '../lib/statusOperador.js';
-import { agregarContadores } from '../lib/agregarContadores.js';
+import { resumosDeEnvios, contadoresVazios, soContadores } from '../lib/consultasAgregadas.js';
 import { limiteSensivel } from '../lib/rateLimit.js';
 import { nomeArquivoSeguro } from '../lib/nomeArquivoSeguro.js';
 import { comTratamentoDeErroUpload } from '../lib/uploadComTratamentoDeErro.js';
@@ -535,13 +535,12 @@ router.patch('/:id/agendar', async (req, res) => {
   if (error) return res.status(500).json({ error: error.message });
   if (!data) return res.status(404).json({ error: 'Envio não encontrado' });
 
-  const { data: itens, error: itensError } = await supabase
-    .from('envio_itens')
-    .select('status, status_entrega')
-    .eq('envio_id', id);
-  if (itensError) return res.status(500).json({ error: itensError.message });
-
-  res.json(montarEnvioResumo(data, agregarContadores(itens || [])));
+  try {
+    const resumos = await resumosDeEnvios([id]);
+    res.json(montarEnvioResumo(data, soContadores(resumos.get(id) ?? contadoresVazios())));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Envio "ativo" no momento -- em_andamento (rodando de verdade) ou pausado
@@ -574,22 +573,15 @@ router.get('/exportar', async (req, res) => {
     .order('created_at', { ascending: false });
   if (error) return res.status(500).json({ error: error.message });
 
-  const ids = (envios || []).map((e) => e.id);
-  let itens = [];
-  if (ids.length) {
-    const { data, error: itensError } = await supabase.from('envio_itens').select('envio_id, status, status_entrega').in('envio_id', ids);
-    if (itensError) return res.status(500).json({ error: itensError.message });
-    itens = data || [];
-  }
-
-  const porEnvio = new Map();
-  for (const item of itens) {
-    if (!porEnvio.has(item.envio_id)) porEnvio.set(item.envio_id, []);
-    porEnvio.get(item.envio_id).push(item);
+  let resumos;
+  try {
+    resumos = await resumosDeEnvios((envios || []).map((e) => e.id));
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 
   const linhas = (envios || []).map((envio) => {
-    const c = agregarContadores(porEnvio.get(envio.id) || []);
+    const c = soContadores(resumos.get(envio.id) ?? contadoresVazios());
     return {
       id: envio.id,
       criado_em: envio.created_at,
@@ -615,13 +607,12 @@ router.get('/:id', async (req, res) => {
   if (envioError) return res.status(500).json({ error: envioError.message });
   if (!envio) return res.status(404).json({ error: 'Envio não encontrado' });
 
-  const { data: itens, error: itensError } = await supabase
-    .from('envio_itens')
-    .select('status, status_entrega')
-    .eq('envio_id', id);
-  if (itensError) return res.status(500).json({ error: itensError.message });
-
-  res.json(montarEnvioResumo(envio, agregarContadores(itens || [])));
+  try {
+    const resumos = await resumosDeEnvios([id]);
+    res.json(montarEnvioResumo(envio, soContadores(resumos.get(id) ?? contadoresVazios())));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Itens de um envio (paginado, com filtro por status/busca no nome/telefone do cliente)
@@ -643,12 +634,15 @@ router.get('/:id/itens', async (req, res) => {
       .eq('usuario_id', usuarioId)
       .or(`nome.ilike.%${buscaEscapada}%,telefone.ilike.%${buscaEscapada}%`);
     if (buscaError) return res.status(500).json({ error: buscaError.message });
+    // O filtro vai na URL (GET): acima de ~150 ids estoura o limite do PostgREST. Busca tão ampla não é útil -- pede pra refinar.
     clienteIdsFiltrados = (clientesEncontrados || []).map((c) => c.id);
+    if (clienteIdsFiltrados.length > 150) return res.status(400).json({ error: 'Busca ampla demais. Digite mais letras do nome ou telefone.' });
   }
 
   let query = supabase
     .from('envio_itens')
-    .select('*, clientes(nome, telefone, valor, vencimento)')
+    // [2026-12] só as colunas que o front usa (antes `*`: message_id, mensagem_override, etc. a cada polling)
+    .select('id, status, status_entrega, erro, enviado_em, telefone_usado, clientes(nome, telefone, valor, vencimento)')
     .eq('envio_id', id)
     .order('created_at', { ascending: true });
 
@@ -689,23 +683,19 @@ router.get('/:id/progresso', async (req, res) => {
   if (envioError) return res.status(500).json({ error: envioError.message });
   if (!envio) return res.status(404).json({ error: 'Envio não encontrado' });
 
-  const { data: itens, error: itensError } = await supabase
-    .from('envio_itens')
-    .select('status, status_entrega, enviado_em')
-    .eq('envio_id', id);
-  if (itensError) return res.status(500).json({ error: itensError.message });
-
-  const enviados = (itens || [])
-    .filter((i) => i.enviado_em)
-    .sort((a, b) => (b.enviado_em || '').localeCompare(a.enviado_em || ''));
-  const ultimo = enviados[0] || null;
-
-  res.json({
-    id: envio.id,
-    status: envio.status,
-    ...agregarContadores(itens || []),
-    ultimo_envio_em: ultimo?.enviado_em ?? null,
-  });
+  // [2026-12] Antes baixava TODOS os itens do lote a cada polling (3s) e somava aqui; agora o banco devolve só os totais.
+  try {
+    const resumos = await resumosDeEnvios([id]);
+    const c = resumos.get(id) ?? contadoresVazios();
+    res.json({
+      id: envio.id,
+      status: envio.status,
+      ...soContadores(c),
+      ultimo_envio_em: c.ultimo_envio_em ?? null,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Lista envios (paginado, com filtros)
@@ -726,21 +716,14 @@ router.get('/', async (req, res) => {
   const { data: envios, error } = await query.range(from, to);
   if (error) return res.status(500).json({ error: error.message });
 
-  const ids = (envios || []).map((e) => e.id);
-  let itensPorEnvio = new Map();
-  if (ids.length) {
-    const { data: itens, error: itensError } = await supabase
-      .from('envio_itens')
-      .select('envio_id, status, status_entrega')
-      .in('envio_id', ids);
-    if (itensError) return res.status(500).json({ error: itensError.message });
-    for (const item of itens || []) {
-      if (!itensPorEnvio.has(item.envio_id)) itensPorEnvio.set(item.envio_id, []);
-      itensPorEnvio.get(item.envio_id).push(item);
-    }
+  let resumos;
+  try {
+    resumos = await resumosDeEnvios((envios || []).map((e) => e.id));
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 
-  const items = (envios || []).map((envio) => montarEnvioResumo(envio, agregarContadores(itensPorEnvio.get(envio.id) || [])));
+  const items = (envios || []).map((envio) => montarEnvioResumo(envio, soContadores(resumos.get(envio.id) ?? contadoresVazios())));
 
   res.json(items);
 });

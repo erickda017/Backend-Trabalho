@@ -15,6 +15,7 @@
 // dashboard.
 import { supabase } from './supabase.js';
 import { normalizarTexto } from './nomeMatch.js';
+import { buscarTodos, emBlocos } from './buscarTodos.js';
 
 // Formato usado em toda a feature: 'YYYY-MM'. Mantido num só lugar pra não
 // divergir da coluna gerada do banco (to_char(data_prazo, 'YYYY-MM')).
@@ -37,16 +38,16 @@ export function rotuloSafra(safra) {
 // vinculados -- mesmo critério de dashboard.routes.js/supervisor.routes.js)
 // de uma safra específica de um usuário.
 async function clientesDaSafra(usuarioId, safra) {
-  const { data, error } = await supabase
-    .from('clientes')
-    .select('id, nome, telefone, tipo_fatura, valor, cliente_principal_id')
-    .eq('usuario_id', usuarioId)
-    .eq('safra', safra)
-    // Sem isso, o PostgREST corta em 1000 linhas por padrão e as métricas
-    // (total_clientes etc) ficam silenciosamente erradas em carteiras
-    // grandes -- mesmo limite já usado em supervisor.routes.js pra evitar
-    // esse corte.
-    .limit(20000);
+  // buscarTodos pagina (o PostgREST corta em 1000 linhas e `.limit(20000)` não passa disso: as métricas
+  // ficavam silenciosamente erradas em carteiras grandes).
+  const { data, error } = await buscarTodos(() =>
+    supabase
+      .from('clientes')
+      .select('id, nome, telefone, tipo_fatura, valor, cliente_principal_id')
+      .eq('usuario_id', usuarioId)
+      .eq('safra', safra)
+      .order('id'),
+  );
   if (error) throw error;
   return data || [];
 }
@@ -62,12 +63,11 @@ async function clientesDaSafra(usuarioId, safra) {
 async function membrosDoGrupoPorPrincipais(usuarioId, idsPrincipais) {
   const mapa = new Map(idsPrincipais.map((id) => [id, [id]]));
   if (!idsPrincipais.length) return mapa;
-  const { data, error } = await supabase
-    .from('clientes')
-    .select('id, cliente_principal_id')
-    .eq('usuario_id', usuarioId)
-    .in('cliente_principal_id', idsPrincipais)
-    .limit(20000);
+  const { data, error } = await emBlocos(idsPrincipais, (bloco) =>
+    buscarTodos(() =>
+      supabase.from('clientes').select('id, cliente_principal_id').eq('usuario_id', usuarioId).in('cliente_principal_id', bloco).order('id'),
+    ),
+  );
   if (error) throw error;
   for (const membro of data || []) {
     const grupo = mapa.get(membro.cliente_principal_id);
@@ -87,12 +87,9 @@ async function idsComTagPago(usuarioId, clienteIds) {
     .ilike('nome', 'Pago')
     .maybeSingle();
   if (!tag) return new Set();
-  const { data, error } = await supabase
-    .from('cliente_tags')
-    .select('cliente_id')
-    .eq('tag_id', tag.id)
-    .in('cliente_id', clienteIds)
-    .limit(20000);
+  const { data, error } = await emBlocos(clienteIds, (bloco) =>
+    buscarTodos(() => supabase.from('cliente_tags').select('cliente_id').eq('tag_id', tag.id).in('cliente_id', bloco).order('cliente_id')),
+  );
   if (error) throw error;
   return new Set((data || []).map((r) => r.cliente_id));
 }
@@ -102,16 +99,18 @@ async function idsComTagPago(usuarioId, clienteIds) {
 // clientes.routes.js (GET /, filtro recebeu_disparo).
 async function idsComDisparo(usuarioId, clienteIds) {
   if (!clienteIds.length) return new Set();
-  const { data: envios } = await supabase.from('envios').select('id').eq('usuario_id', usuarioId).limit(20000);
-  const envioIds = (envios || []).map((e) => e.id);
-  if (!envioIds.length) return new Set();
-  const { data, error } = await supabase
-    .from('envio_itens')
-    .select('cliente_id')
-    .in('envio_id', envioIds)
-    .in('cliente_id', clienteIds)
-    .eq('status', 'enviado')
-    .limit(20000);
+  // Dono pelo join com envios (antes: lista de até 20 mil ids de lotes na URL).
+  const { data, error } = await emBlocos(clienteIds, (bloco) =>
+    buscarTodos(() =>
+      supabase
+        .from('envio_itens')
+        .select('id, cliente_id, envios!inner(usuario_id)')
+        .eq('envios.usuario_id', usuarioId)
+        .in('cliente_id', bloco)
+        .eq('status', 'enviado')
+        .order('id'),
+    ),
+  );
   if (error) throw error;
   return new Set((data || []).map((r) => r.cliente_id).filter(Boolean));
 }
@@ -200,12 +199,9 @@ export async function calcularMetricasSafra(usuarioId, safra) {
 
 /** Todas as safras com clientes ativos hoje, para um usuário (ordem: mais recente primeiro). */
 export async function listarSafrasAtivas(usuarioId) {
-  const { data, error } = await supabase
-    .from('clientes')
-    .select('safra')
-    .eq('usuario_id', usuarioId)
-    .not('safra', 'is', null)
-    .limit(20000);
+  const { data, error } = await buscarTodos(() =>
+    supabase.from('clientes').select('safra').eq('usuario_id', usuarioId).not('safra', 'is', null).order('id'),
+  );
   if (error) throw error;
   const distintas = [...new Set((data || []).map((c) => c.safra))];
   return distintas.sort().reverse();
@@ -274,12 +270,13 @@ function safraEstaFechada(safra) {
 // dos dados operacionais). Idempotente: rodar de novo só atualiza o mesmo
 // registro (upsert por usuario_id+safra).
 export async function consolidarSafrasFechadas() {
-  const { data: usuarios, error } = await supabase.from('clientes').select('usuario_id').not('safra', 'is', null).limit(20000);
+  // Usuários vêm de `perfis` (lista pequena) em vez de varrer `clientes` inteira só pra achar usuario_id distinto.
+  const { data: usuarios, error } = await supabase.from('perfis').select('id');
   if (error) {
-    console.error('[safras] erro ao buscar usuários com safra ativa:', error.message);
+    console.error('[safras] erro ao buscar usuários:', error.message);
     return 0;
   }
-  const usuarioIds = [...new Set((usuarios || []).map((u) => u.usuario_id).filter(Boolean))];
+  const usuarioIds = (usuarios || []).map((u) => u.id).filter(Boolean);
 
   let consolidadas = 0;
   for (const usuarioId of usuarioIds) {

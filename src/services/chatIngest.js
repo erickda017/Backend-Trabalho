@@ -364,7 +364,10 @@ async function upsertConversa(params) {
   return atualizarResumoConversa(existente, params);
 }
 
-async function processarMensagem(sock, waMessage, usuarioId) {
+// `baixarMidia: false` (histórico inicial): registra a mensagem sem baixar o arquivo. [2026-12] O lote de histórico que o
+// WhatsApp manda ao parear traz milhares de mensagens antigas; baixar cada foto/áudio/documento delas e subir pro Storage
+// era uma das maiores fontes de tráfego (a mensagem nova de um cliente, 'notify', continua baixando a mídia normalmente).
+async function processarMensagem(sock, waMessage, usuarioId, { baixarMidia = true } = {}) {
   const key = waMessage.key;
   const remoteJid = key?.remoteJid;
   const messageId = key?.id;
@@ -434,7 +437,7 @@ async function processarMensagem(sock, waMessage, usuarioId) {
 
   let anexoPath = null;
   let anexoNome = null;
-  if (interpretado.mediaMsg) {
+  if (interpretado.mediaMsg && baixarMidia) {
     try {
       const resultado = await baixarEGuardarMidia(sock, waMessage, interpretado, telefone, messageId, usuarioId);
       anexoPath = resultado.anexoPath;
@@ -541,6 +544,6 @@ export async function registrarHistoricoInicial(sock, messages, usuarioId) {
   // Processa em ordem cronológica pra "última mensagem" da conversa ficar coerente.
   const ordenadas = [...messages].sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0));
   for (const m of ordenadas) {
-    await processarMensagem(sock, m, usuarioId);
+    await processarMensagem(sock, m, usuarioId, { baixarMidia: false });
   }
 }

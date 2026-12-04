@@ -7,6 +7,12 @@ const TABLE = 'whatsapp_sessions';
 // Lê uma "chave" da sessão (creds, ou uma key de criptografia tipo session/sender-key/etc).
 // Os dados do Baileys têm Buffers dentro, por isso passamos pelo BufferJSON (replacer/reviver)
 // pra não perder o tipo Buffer ao ir/voltar do JSONB do Postgres.
+function desempacotar(linhaData) {
+  // [2026-10] Linha cifrada = { __enc: "enc:v1:..." }; legado em texto puro segue legível.
+  if (typeof linhaData?.__enc === 'string') return JSON.parse(decifrar(linhaData.__enc), BufferJSON.reviver);
+  return JSON.parse(JSON.stringify(linhaData), BufferJSON.reviver);
+}
+
 async function readData(sessionId, key) {
   const { data, error } = await supabase
     .from(TABLE)
@@ -17,9 +23,18 @@ async function readData(sessionId, key) {
 
   if (error) throw error;
   if (!data) return null;
-  // [2026-10] Linha cifrada = { __enc: "enc:v1:..." }; legado em texto puro segue legível.
-  if (typeof data.data?.__enc === 'string') return JSON.parse(decifrar(data.data.__enc), BufferJSON.reviver);
-  return JSON.parse(JSON.stringify(data.data), BufferJSON.reviver);
+  return desempacotar(data.data);
+}
+
+// [2026-12] Várias chaves numa só consulta (antes: um SELECT por chave -- dezenas por mensagem).
+async function readMany(sessionId, keys) {
+  const achadas = new Map();
+  for (let i = 0; i < keys.length; i += 100) {
+    const { data, error } = await supabase.from(TABLE).select('key, data').eq('session_id', sessionId).in('key', keys.slice(i, i + 100));
+    if (error) throw error;
+    for (const l of data || []) achadas.set(l.key, desempacotar(l.data));
+  }
+  return achadas;
 }
 
 // As chaves do Baileys (creds, sessões Signal) permitem se passar pelo número
@@ -83,27 +98,37 @@ export async function useSupabaseAuthState(sessionId = 'default') {
       keys: {
         get: async (type, ids) => {
           const data = {};
-          await Promise.all(
-            ids.map(async (id) => {
-              let value = await readData(sessionId, `${type}-${id}`);
-              if (type === 'app-state-sync-key' && value) {
-                value = proto.Message.AppStateSyncKeyData.fromObject(value);
-              }
-              data[id] = value;
-            })
-          );
+          const achadas = await readMany(sessionId, ids.map((id) => `${type}-${id}`));
+          for (const id of ids) {
+            let value = achadas.get(`${type}-${id}`) ?? null;
+            if (type === 'app-state-sync-key' && value) {
+              value = proto.Message.AppStateSyncKeyData.fromObject(value);
+            }
+            data[id] = value;
+          }
           return data;
         },
+        // [2026-12] Um upsert (e um delete) por chamada em vez de uma ida ao banco por chave.
         set: async (data) => {
-          const tasks = [];
+          const agora = new Date().toISOString();
+          const gravar = [];
+          const apagar = [];
           for (const category in data) {
             for (const id in data[category]) {
               const value = data[category][id];
               const key = `${category}-${id}`;
-              tasks.push(value ? writeData(sessionId, key, value) : removeData(sessionId, key));
+              if (value) gravar.push({ session_id: sessionId, key, data: empacotar(value), updated_at: agora });
+              else apagar.push(key);
             }
           }
-          await Promise.all(tasks);
+          for (let i = 0; i < gravar.length; i += 100) {
+            const { error } = await supabase.from(TABLE).upsert(gravar.slice(i, i + 100), { onConflict: 'session_id,key' });
+            if (error) throw error;
+          }
+          for (let i = 0; i < apagar.length; i += 100) {
+            const { error } = await supabase.from(TABLE).delete().eq('session_id', sessionId).in('key', apagar.slice(i, i + 100));
+            if (error) throw error;
+          }
         },
       },
     },

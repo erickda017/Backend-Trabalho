@@ -99,12 +99,13 @@ router.get('/conversas/:id/mensagens', async (req, res) => {
     .from('mensagens')
     .select('*')
     .eq('conversa_id', id)
-    .order('created_at', { ascending: true })
+    // [2026-12] As 500 MAIS RECENTES (antes: ascendente + limit = as 500 mais antigas, e conversa longa perdia o fim).
+    .order('created_at', { ascending: false })
     .limit(500);
 
   if (error) return res.status(500).json({ error: error.message });
 
-  const mensagens = data || [];
+  const mensagens = (data || []).reverse(); // a tela espera em ordem cronológica
   const urls = urlsProxyArquivo('chat-midia', mensagens.map((m) => m.anexo_path || null));
   res.json(mensagens.map((m, i) => ({ ...m, anexo_url: urls[i] })));
 });

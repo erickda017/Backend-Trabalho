@@ -30,11 +30,12 @@ export function criarSupabaseFalso({ tabelas = {}, restricoes = {}, tabelasAusen
       neq(c, v) { filtros.push((l) => l[c] !== v); return q; },
       in(c, vs) { filtros.push((l) => vs.includes(l[c])); return q; },
       is(c, v) { filtros.push((l) => (v === null ? l[c] == null : l[c] === v)); return q; },
-      // "col.is.null,col.eq.valor" (qualquer uma casa). Só is/eq: o que as rotas usam.
+      // "col.is.null,col.eq.valor" (qualquer uma casa). Só is/eq/neq: o que as rotas usam.
       or(expr) {
         const cond = String(expr).split(',').map((t) => {
           const [c, o, ...r] = t.split('.');
-          const v = r.join('.');
+          const v = r.join('.').replace(/^"(.*)"$/, '$1').replace(/\\(.)/g, '$1');
+          if (o === 'neq') return (l) => String(l[c]) !== v;
           return (l) => (o === 'is' ? (v === 'null' ? l[c] == null : String(l[c]) === v) : String(l[c]) === v);
         });
         filtros.push((l) => cond.some((f) => f(l)));

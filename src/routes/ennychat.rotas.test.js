@@ -11,9 +11,12 @@ const { default: express } = await import('express');
 const { __usarClienteDeTeste } = await import('../lib/supabase.js');
 const { criarSupabaseFalso } = await import('../lib/email/supabaseFalso.js');
 const { crc16ccitt } = await import('../lib/pixValidacao.js');
-const { default: rotaEnnychat, __reiniciarM33 } = await import('./ennychat.routes.js');
+const { default: rotaEnnychat, __reiniciarM33, __limparAssinaturasFaturas } = await import('./ennychat.routes.js');
 const { requireAuth } = await import('../middleware/auth.js');
-const { gerarToken, hashToken } = await import('../lib/tokenExtensao.js');
+const { gerarToken, hashToken, __limparCacheTokens } = await import('../lib/tokenExtensao.js');
+const { limparCacheAuth } = await import('../middleware/auth.js');
+const { invalidarCache } = await import('../lib/cacheCurto.js');
+const { __reiniciarRpc } = await import('../lib/consultasAgregadas.js');
 
 // Pix válido (CRC conferido) para os cenários.
 const montarPix = (nome) => {
@@ -44,6 +47,8 @@ function banco({ clientes = [], faturas = [], anexos = [], aceitos = ['fatura_en
 
 // servidor local com a autenticação REAL (sessão do Supabase é simulada em auth.getUser)
 async function servidor(db, usuario = 'u1') {
+  // caches de processo (sessão, token da extensão, pendências, funções SQL ausentes) não podem vazar entre cenários
+  limparCacheAuth(); __limparCacheTokens(); invalidarCache('ennychat:'); __reiniciarRpc();
   db.auth = { getUser: async (t) => (t === 'sessao-valida' ? { data: { user: { id: usuario, email: `${usuario}@x.com` } }, error: null } : { data: null, error: { message: 'x' } }) };
   const app = express();
   app.use(express.json({ limit: '2mb' }));
@@ -370,5 +375,39 @@ test('/estado ao abrir a ficha: diz se já existe, se há Pix pronto (sem entreg
     // status fora da lista: não há Pix "pronto"
     db.__dados.clientes[0].ennychat_status = 'contato_estabelecido';
     assert.equal((await s.chamar('GET', `${BASE}/faturas/1600/estado`)).json.pix_ok, false);
+  } finally { s.fechar(); }
+});
+
+test('reenvio da MESMA ficha não regrava ennychat_faturas nem o cliente (menos escrita/banda); mudança real grava', async () => {
+  __limparAssinaturasFaturas();
+  const db = banco();
+  const s = await servidor(db);
+  try {
+    const f = fatura({ id_externo: '900', venda_os: '900' });
+    await sync(s.chamar, f);
+    const fat1 = db.__dados.ennychat_faturas[0].atualizado_em;
+    const st1 = db.__dados.clientes[0].ennychat_status_em;
+    await new Promise((r) => setTimeout(r, 5));
+    const r2 = await sync(s.chamar, f);
+    assert.equal(r2.json.estado, 'sincronizado');
+    assert.equal(db.__dados.ennychat_faturas[0].atualizado_em, fat1, 'upsert idêntico deve ser pulado');
+    assert.equal(db.__dados.clientes[0].ennychat_status_em, st1, 'status igual e recente não é regravado');
+    await sync(s.chamar, { ...f, valor: '99.00', faturas: [{ ...f.faturas[0], valor: '99.00' }] });
+    assert.notEqual(db.__dados.ennychat_faturas[0].atualizado_em, fat1, 'valor mudou: grava de novo');
+  } finally { s.fechar(); }
+});
+
+test('POST /anexo/checar: sem cadastro/anexo novo pede envio; anexo vinculado conhecido dispensa o upload; erro 400 sem id', async () => {
+  const db = banco({ clientes: [{ id: 'c1', usuario_id: 'u1', campanha: 'cobranca', ennychat_fatura_id: '77', pdf_path: 'c1/x.pdf', nome: 'A', telefone: tel() }],
+    anexos: [{ id: 'a1', usuario_id: 'u1', fatura_externa_id: '77', anexo_id: 'ANEXO-1', sha256: 'f'.repeat(64), estado: 'vinculado', cliente_id: 'c1', atualizado_em: new Date().toISOString() }] });
+  const s = await servidor(db);
+  try {
+    assert.equal((await s.chamar('POST', `${BASE}/faturas/77/anexo/checar`, {})).status, 400);
+    const novo = await s.chamar('POST', `${BASE}/faturas/77/anexo/checar`, { anexo_id: 'OUTRO' });
+    assert.equal(novo.json.precisa_enviar, true);
+    const conhecido = await s.chamar('POST', `${BASE}/faturas/77/anexo/checar`, { anexo_id: 'ANEXO-1' });
+    assert.deepEqual([conhecido.json.precisa_enviar, conhecido.json.estado], [false, 'vinculado']);
+    const semCadastro = await s.chamar('POST', `${BASE}/faturas/999/anexo/checar`, { anexo_id: 'ANEXO-1' });
+    assert.equal(semCadastro.json.precisa_enviar, true);
   } finally { s.fechar(); }
 });

@@ -3,6 +3,7 @@ import { enviarMensagemComPdf, enviarMensagemComAnexo, enviarMensagemTexto, vali
 import { dispararWebhook } from './webhook.js';
 import { registrarMensagemSaida } from './chatIngest.js';
 import { logLimitado } from '../lib/log.js';
+import { buscarTodos } from '../lib/buscarTodos.js';
 
 const MIN_DELAY = Number(process.env.MIN_DELAY_MS || 5000);
 const MAX_DELAY = Number(process.env.MAX_DELAY_MS || 15000);
@@ -272,6 +273,7 @@ async function enviarItem(item, envio, usuarioId) {
     }
 
     await dispararWebhook('mensagem_enviada', { cliente, envio_id: envio.id, message_id: messageId });
+    return true; // enviado de verdade (processarDisparo usa isso pra contar o limite diário sem consultar o banco a cada item)
   } catch (err) {
     // [log] limitado por envio: num lote de 300 com o mesmo problema saíam
     // 300 linhas. O erro de CADA item continua gravado em envio_itens.erro.
@@ -293,6 +295,8 @@ export async function processarDisparo(envioId, usuarioId) {
   execucao.isRunning = true;
   execucao.envioAtualId = envioId;
   let contadorLote = 0;
+  let enviadosHoje = null; // cache do limite diário (ver o loop abaixo)
+  let diaContado = 0;
 
   try {
     const { data: envio, error: envioError } = await supabase
@@ -307,11 +311,17 @@ export async function processarDisparo(envioId, usuarioId) {
     await supabase.from('envios').update({ status: 'em_andamento', retomar_em: null }).eq('id', envioId).eq('usuario_id', usuarioId);
     await dispararWebhook('disparo_iniciado', { envio_id: envioId });
 
-    const { data: itens, error: itensError } = await supabase
-      .from('envio_itens')
-      .select('*, clientes(*)')
-      .eq('envio_id', envioId)
-      .eq('status', 'pendente');
+    // [2026-12] Pagina (o PostgREST corta em 1000 linhas: um lote maior terminava como 'concluido' com itens ainda
+    // pendentes). Ordem estável pra paginação não repetir/pular linha.
+    const { data: itens, error: itensError } = await buscarTodos(() =>
+      supabase
+        .from('envio_itens')
+        .select('*, clientes(*)')
+        .eq('envio_id', envioId)
+        .eq('status', 'pendente')
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true }),
+    );
 
     if (itensError) throw itensError;
 
@@ -386,7 +396,13 @@ export async function processarDisparo(envioId, usuarioId) {
         }
 
         if (DAILY_LIMIT > 0) {
-          const enviadosHoje = await contarEnviadosHoje(usuarioId);
+          // [2026-12] Conta no banco só no começo (e na virada do dia); depois incrementa em memória a cada envio --
+          // antes era uma consulta com join a cada mensagem. Um disparo por usuário por vez, então ninguém mais soma aqui.
+          const diaAtual = inicioDoDiaBR().getTime();
+          if (enviadosHoje === null || diaAtual !== diaContado) {
+            enviadosHoje = await contarEnviadosHoje(usuarioId);
+            diaContado = diaAtual;
+          }
           if (enviadosHoje >= DAILY_LIMIT) {
             const retomarEm = proximaJanela();
             await supabase
@@ -405,7 +421,8 @@ export async function processarDisparo(envioId, usuarioId) {
           }
         }
 
-        await enviarItem(item, envio, usuarioId);
+        const enviou = await enviarItem(item, envio, usuarioId);
+        if (enviou && enviadosHoje !== null) enviadosHoje += 1;
         contadorLote++;
 
         if (delayDaJanela != null) {

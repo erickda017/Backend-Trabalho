@@ -5,6 +5,8 @@ import { buscarTodos } from '../lib/buscarTodos.js';
 import { escaparFiltroPostgrest } from '../lib/filtros.js';
 import { achatarTags } from '../lib/achatarTags.js';
 import { agregarContadores as agregarContadoresBase } from '../lib/agregarContadores.js';
+import { chamarRpc, resumosDeEnvios, contadoresVazios, soContadores } from '../lib/consultasAgregadas.js';
+import { cacheCurto } from '../lib/cacheCurto.js';
 
 // [2026-08] SUPERVISOR: único papel que enxerga dados de TODOS os operadores
 // (é uma operação única -- ver decisão no chat, não multi-empresa). Todo
@@ -95,6 +97,58 @@ async function serieDisparosGlobalPorDia(dias = 7) {
   return serie;
 }
 
+// [2026-12] Resumo por operador calculado no banco (função supervisor_resumo_operadores, migration-35):
+// antes baixava as carteiras e os lotes de TODOS os operadores (cortado em 20 mil/50 mil linhas) e somava aqui.
+// Devolve null se a função ainda não existir -- as rotas caem no caminho antigo.
+async function resumoOperadoresViaBanco() {
+  const rpc = await chamarRpc('supervisor_resumo_operadores', {});
+  if (rpc.indisponivel) return null;
+  return new Map((rpc.data || []).map((l) => [l.usuario_id, Object.fromEntries(Object.entries(l).map(([k, v]) => [k, k === 'usuario_id' ? v : Number(v)]))]));
+}
+
+async function dashboardViaBanco() {
+  const inicioJanela = inicioDoDiaBR(6);
+  const [mapa, perfisRes, dash] = await Promise.all([
+    resumoOperadoresViaBanco(),
+    supabase.from('perfis').select('id, email, nome'),
+    chamarRpc('dashboard_resumo', { p_usuario: null, p_inicio_hoje: inicioDoDiaBR().toISOString(), p_inicio_janela: inicioJanela.toISOString(), p_dias: 7 }),
+  ]);
+  if (!mapa || dash.indisponivel || !dash.data) return null;
+  if (perfisRes.error) throw perfisRes.error;
+  const perfis = perfisRes.data || [];
+  const vazio = { total_clientes: 0, com_pdf: 0, com_pix: 0, disparos_em_andamento: 0, disparos_concluidos: 0, enviados: 0, entregues: 0, lidos: 0, falhas: 0, pendentes: 0 };
+  const linhas = perfis.map((p) => ({ p, r: mapa.get(p.id) ?? vazio }));
+  const soma = (campo) => linhas.reduce((acc, { r }) => acc + r[campo], 0);
+  return {
+    totais: {
+      operadores: perfis.length,
+      clientes: soma('total_clientes'),
+      com_pix: soma('com_pix'),
+      disparos_em_andamento: soma('disparos_em_andamento'),
+      disparos_concluidos: soma('disparos_concluidos'),
+      enviados: soma('enviados'),
+      falhas: soma('falhas'),
+      pendentes: soma('pendentes'),
+      valor_medio: Number(dash.data.valor_medio),
+      valor_total: Number(dash.data.valor_total),
+      faturas_com_valor: Number(dash.data.faturas_com_valor),
+    },
+    serie_disparos_7dias: dash.data.serie_disparos_7dias,
+    por_operador: linhas.map(({ p, r }) => ({
+      operador: { id: p.id, email: p.email, nome: p.nome || p.email },
+      total_clientes: r.total_clientes,
+      com_pdf: r.com_pdf,
+      com_pix: r.com_pix,
+      disparos_em_andamento: r.disparos_em_andamento,
+      disparos_concluidos: r.disparos_concluidos,
+      enviados: r.enviados,
+      entregues: r.entregues,
+      lidos: r.lidos,
+      falhas: r.falhas,
+    })),
+  };
+}
+
 // GET /api/supervisor/operadores -- lista todo mundo que já logou (perfis),
 // com um resumo rápido de carteira. Base do dashboard e dos filtros
 // "por operador" nas outras telas do Supervisor.
@@ -102,6 +156,20 @@ router.get('/operadores', async (req, res) => {
   try {
     const { data: perfis, error } = await supabase.from('perfis').select('id, email, nome, role, created_at').order('email');
     if (error) throw error;
+
+    const doBanco = await cacheCurto('supervisor:operadores', 15_000, resumoOperadoresViaBanco);
+    if (doBanco) {
+      return res.json((perfis || []).map((p) => {
+        const r = doBanco.get(p.id);
+        return {
+          ...p,
+          total_clientes: r?.total_clientes ?? 0,
+          total_com_pix: r?.com_pix ?? 0,
+          disparos_em_andamento: r?.disparos_em_andamento ?? 0,
+          disparos_concluidos: r?.disparos_concluidos ?? 0,
+        };
+      }));
+    }
 
     const ids = (perfis || []).map((p) => p.id);
     // [correção] sem .limit() aqui, o PostgREST aplica o teto default dele
@@ -222,20 +290,7 @@ router.get('/disparos', async (req, res) => {
     const { data: envios, error } = await query.range(from, to);
     if (error) throw error;
 
-    const ids = (envios || []).map((e) => e.id);
-    let itensPorEnvio = new Map();
-    if (ids.length) {
-      const { data: itens, error: itensError } = await supabase
-        .from('envio_itens')
-        .select('envio_id, status, status_entrega')
-        .in('envio_id', ids)
-        .limit(50000);
-      if (itensError) throw itensError;
-      for (const item of itens || []) {
-        if (!itensPorEnvio.has(item.envio_id)) itensPorEnvio.set(item.envio_id, []);
-        itensPorEnvio.get(item.envio_id).push(item);
-      }
-    }
+    const resumos = await resumosDeEnvios((envios || []).map((e) => e.id), { numeroInvalidoSeparado: false });
 
     const operadores = await mapaOperadores();
     const lista = (envios || []).map((envio) => ({
@@ -245,7 +300,7 @@ router.get('/disparos', async (req, res) => {
       status: envio.status,
       template_mensagem: envio.template_mensagem,
       operador: operadores.get(envio.usuario_id) || null,
-      ...agregarContadores(itensPorEnvio.get(envio.id) || []),
+      ...soContadores(resumos.get(envio.id) ?? contadoresVazios(false)),
     }));
     res.json(lista);
   } catch (err) {
@@ -257,6 +312,9 @@ router.get('/disparos', async (req, res) => {
 // totais gerais, pra tela de Dashboard do Supervisor.
 router.get('/dashboard', async (req, res) => {
   try {
+    const rapido = await cacheCurto('supervisor:dashboard', 15_000, dashboardViaBanco);
+    if (rapido) return res.json(rapido);
+
     const [
       { data: perfis, error: perfisError },
       { data: clientesRaw, error: clientesError },

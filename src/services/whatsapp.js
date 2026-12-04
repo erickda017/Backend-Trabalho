@@ -1,4 +1,4 @@
-import makeWASocket, { DisconnectReason } from '@whiskeysockets/baileys';
+import makeWASocket, { DisconnectReason, makeCacheableSignalKeyStore, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import QRCode from 'qrcode';
@@ -10,6 +10,35 @@ import { registrarMensagensRecebidas, registrarHistoricoInicial } from './chatIn
 import { logLimitado, logVerboso } from '../lib/log.js';
 
 const logger = pino({ level: 'silent' });
+
+// [2026-12] "Conectando..." para sempre / sem QR: o WhatsApp recusa (erro 405 "Connection Failure") a versão do protocolo
+// que vem fixa dentro do Baileys quando ela fica velha, e o socket fecha ANTES de gerar o QR. A correção recomendada pelo
+// próprio Baileys é pedir a versão atual do WhatsApp Web ao conectar. Cache de 6h; se a consulta falhar, usa a do Baileys.
+// WA_VERSION="2,3000,1056491763" fixa a versão à mão (sem consulta) caso precise.
+const VERSAO_WA_TTL_MS = 6 * 60 * 60 * 1000;
+let versaoWaCache = { versao: null, em: 0 };
+async function obterVersaoWA() {
+  const fixa = String(process.env.WA_VERSION ?? '').split(',').map((n) => Number(n.trim()));
+  if (fixa.length === 3 && fixa.every((n) => Number.isInteger(n) && n > 0)) return fixa;
+  if (versaoWaCache.versao && Date.now() - versaoWaCache.em < VERSAO_WA_TTL_MS) return versaoWaCache.versao;
+  try {
+    const r = await Promise.race([
+      fetchLatestBaileysVersion(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout ao consultar a versão do WhatsApp')), 8000)),
+    ]);
+    if (Array.isArray(r?.version) && r.version.length === 3) {
+      versaoWaCache = { versao: r.version, em: Date.now() };
+      return r.version;
+    }
+  } catch (err) {
+    logLimitado('wa-versao', 'warn', `[whatsapp] não consegui buscar a versão atual do WhatsApp (${err.message}); usando a do Baileys.`);
+  }
+  return versaoWaCache.versao ?? undefined; // undefined = o padrão embutido no Baileys
+}
+
+// Reconexão automática com espera crescente (2s, 4s... até 60s): fechar e reabrir sem pausa, em loop, mantinha a tela em
+// "conectando" e martelava o WhatsApp (risco de bloqueio do número).
+const reconexaoEspera = (tentativas) => Math.min(2000 * 2 ** Math.max(0, tentativas - 1), 60_000);
 
 // Baileys manda status como número: 0=pendente 1=enviado(servidor) 2=entregue(dispositivo) 3=lido 4=reproduzido(audio)
 const STATUS_MAP = { 2: 'entregue', 3: 'lido', 4: 'lido' };
@@ -68,6 +97,8 @@ function estadoInicial(usuarioId, slot) {
     configurada: false, // true assim que já pareou alguma vez (tem creds salvas)
     clearAuthState: null,
     desconectandoManual: false, // true durante um logoutUsuario() em andamento -- evita a corrida abaixo
+    falhasSeguidas: 0, // quedas seguidas sem chegar a conectar (alimenta a espera da reconexão)
+    erroConexao: null, // último motivo de queda (aparece no status para diagnóstico)
   };
 }
 
@@ -120,15 +151,29 @@ export async function conectarUsuario(usuarioId, slot = SLOT_PADRAO) {
   if (estado.status === 'connecting' || estado.status === 'connected') return getStatusUsuario(usuarioId, slot);
 
   estado.status = 'connecting';
+  try {
+    return await iniciarSocket(estado, usuarioId, slot);
+  } catch (err) {
+    // Falhou antes de ter socket (banco fora, credencial ilegível...): não deixa o status preso em "connecting".
+    if (!estado.sock) estado.status = 'disconnected';
+    estado.erroConexao = String(err?.message ?? err).slice(0, 200);
+    throw err;
+  }
+}
 
+async function iniciarSocket(estado, usuarioId, slot) {
   // session_id da tabela whatsapp_sessions é `usuarioId` (slot 1) ou
   // `usuarioId:2` (slot 2) -- ver chaveSessao(). Cada slot de cada operador
   // com sua própria linha de credenciais, totalmente isolada.
   const { state, saveCreds, clearState } = await useSupabaseAuthState(chaveSessao(usuarioId, slot));
   estado.clearAuthState = clearState;
 
+  const version = await obterVersaoWA();
   const sock = makeWASocket({
-    auth: state,
+    ...(version ? { version } : {}),
+    // [2026-12] Cache em memória das chaves de criptografia (recomendado pelo Baileys): sem ele CADA leitura de chave
+    // era uma ida ao Supabase (dezenas por mensagem enviada/recebida).
+    auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
     logger,
     printQRInTerminal: false,
     // Default (60s) é curto pra latência Render <-> WhatsApp -- foi o que estourou
@@ -156,6 +201,8 @@ export async function conectarUsuario(usuarioId, slot = SLOT_PADRAO) {
     }
 
     if (connection === 'open') {
+      estado.falhasSeguidas = 0;
+      estado.erroConexao = null;
       estado.status = 'connected';
       estado.lastQr = null;
       estado.configurada = true;
@@ -180,10 +227,21 @@ export async function conectarUsuario(usuarioId, slot = SLOT_PADRAO) {
         'log',
         `[whatsapp] usuário ${usuarioId} (slot ${slot}) conexão fechada (statusCode=${statusCode ?? '-'}). Reconectar? ${shouldReconnect}`
       );
+      estado.falhasSeguidas += 1;
+      estado.erroConexao = `${lastDisconnect?.error?.message ?? 'conexão fechada'} (${statusCode ?? '-'})`;
+      if (statusCode === 405 || statusCode === 428) {
+        // 405 = versão do protocolo recusada: renova a versão guardada para a próxima tentativa já usar a atual.
+        versaoWaCache = { versao: null, em: 0 };
+      }
       if (shouldReconnect) {
-        conectarUsuario(usuarioId, slot).catch((err) =>
-          logLimitado(`wa-reconn-err:${usuarioId}:${slot}`, 'error', `[whatsapp] erro ao reconectar usuário ${usuarioId} (slot ${slot}):`, err.message)
-        );
+        estado.sock = null; // o socket antigo morreu; deixa o próximo conectarUsuario criar outro
+        // Reconecta direto na 1ª queda (pode ter sido só um solavanco de rede); depois, com espera crescente.
+        setTimeout(() => {
+          if (estado.desconectandoManual || estado.sock) return; // o usuário agiu nesse meio-tempo
+          conectarUsuario(usuarioId, slot).catch((err) =>
+            logLimitado(`wa-reconn-err:${usuarioId}:${slot}`, 'error', `[whatsapp] erro ao reconectar usuário ${usuarioId} (slot ${slot}):`, err.message)
+          );
+        }, estado.falhasSeguidas <= 1 ? 0 : reconexaoEspera(estado.falhasSeguidas));
       }
     }
   });
@@ -288,6 +346,7 @@ export function getStatusUsuario(usuarioId, slot = SLOT_PADRAO) {
     nome: e.nome,
     ultima_conexao: e.ultimaConexao,
     mensagens_enviadas: e.mensagensEnviadas,
+    erro: e.status === 'connected' ? null : e.erroConexao, // por que a última tentativa caiu (diagnóstico na tela)
   };
 }
 

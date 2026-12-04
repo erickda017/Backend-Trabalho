@@ -20,7 +20,9 @@ import { limiteSensivel, limiteImportacaoArquivo } from '../lib/rateLimit.js';
 import { armazenamento } from '../lib/armazenamento.js';
 import { buscarTodos } from '../lib/buscarTodos.js';
 import { statsDisparoPorCliente, rpcAusente, marcarRpcAusente, erroDeFuncaoAusente } from '../lib/consultasAgregadas.js';
-import { criarIndiceDuplicados } from '../lib/duplicadosImportacao.js';
+import { cadastrarOuLocalizar } from '../lib/cadastroEmLote.js';
+import { normalizarListaTelefones, MAX_TELEFONES_AVULSOS } from '../lib/telefonesAvulsos.js';
+import { normalizarVariantes } from '../lib/telefone.js';
 
 const router = Router();
 const upload = multer({
@@ -104,99 +106,25 @@ router.post('/importar-lista', limiteSensivel, async (req, res) => {
     return res.status(413).json({ error: `Lote grande demais (${itens.length} linhas, limite 1000). Divida em partes menores.` });
   }
 
-  const criados = [];
-  const erros = [];
-  const jaExistiam = [];
-
-  // [2026-10] SÓ ADICIONA O QUE É NOVO: carrega a carteira de cobrança do
-  // operador uma vez e pula quem já está cadastrado (mesmo telefone ou mesmo
-  // contrato) em vez de regravar -- ver lib/duplicadosImportacao.js. Antes era
-  // upsert por telefone: sobrescrevia o cliente existente e, com telefone novo
-  // mas contrato repetido, caía no índice único de contrato com erro.
+  // [2026-10] SÓ ADICIONA O QUE É NOVO: carrega a carteira de cobrança do operador uma vez e não regrava quem já está
+  // cadastrado (mesmo telefone ou mesmo contrato) -- ver lib/duplicadosImportacao.js e lib/cadastroEmLote.js (núcleo
+  // compartilhado com o Disparo: [2026-12] além de contar, devolve o id de cada cliente, novo ou já existente).
   const { data: existentes, error: existentesError } = await buscarTodos(() =>
     supabase
       .from('clientes')
-      .select('telefone, numero_contrato')
+      .select('id, nome, telefone, numero_contrato')
       .eq('usuario_id', req.user.id)
       .eq('campanha', 'cobranca')
       .order('id'),
   );
   if (existentesError) return res.status(500).json({ error: existentesError.message });
-  const indice = criarIndiceDuplicados(existentes);
 
-  // Valida e separa duplicatas primeiro (tudo em memória); só o que é novo vai pro banco.
-  const novos = [];
-  for (const item of itens) {
-    const telefoneNormalizado = normalizarTelefone(item?.numero);
-    if (!item?.nome || !telefoneNormalizado) {
-      erros.push({ ...item, erro: 'nome ou telefone inválido' });
-      continue;
-    }
-    const motivoDuplicata = indice.motivo(telefoneNormalizado, item.numero_contrato);
-    if (motivoDuplicata) {
-      jaExistiam.push({ nome: item.nome, motivo: motivoDuplicata });
-      continue;
-    }
-    // O mesmo telefone/contrato repetido DENTRO da própria lista também é duplicata.
-    indice.registrar(telefoneNormalizado, item.numero_contrato);
-    novos.push({ item, telefone: telefoneNormalizado });
-  }
-
-  // `campanha` fica no default ('cobranca') -- este fluxo nunca grava a carteira de Ativação Chip. `importado_em`
-  // (migration-29) marca a data da importação; se a migration ainda não rodou, a coluna não existe e o PostgREST
-  // recusa o insert inteiro -- aí regrava sem ela.
-  const linhaDe = ({ item, telefone }, extra) => ({
-    usuario_id: req.user.id,
-    nome: item.nome,
-    telefone,
-    valor: item.valor ?? null,
-    tipo_fatura: item.tipo_fatura ?? null,
-    data_prazo: item.data_prazo ?? null,
-    numero_contrato: item.numero_contrato ?? null,
-    data_contrato: item.data_contrato ?? null,
-    ...extra,
+  const { resultados, criados: totalCriados, jaExistiam: totalJaExistiam } = await cadastrarOuLocalizar({
+    supabase, usuarioId: req.user.id, itens, existentes,
   });
-  const faltaColunaImportadoEm = (error) =>
-    error && (error.code === 'PGRST204' || error.code === '42703' || /importado_em/.test(error.message || ''));
-
-  // [2026-12] Inserção em lotes de 100 (antes: 1 insert + 2 consultas de associação POR cliente, em série -- até 3000 idas
-  // ao banco numa importação de 1000). Lote que falhar (duplicata concorrente, dado ruim) cai no insert linha a linha.
-  const registrarCriado = ({ item }, id) => criados.push({ ...item, cliente_id: id });
-  const gravarUm = async (n) => {
-    const gravar = (extra) => supabase.from('clientes').insert(linhaDe(n, extra)).select('id').single();
-    let { data, error } = await gravar({ importado_em: new Date().toISOString() });
-    if (faltaColunaImportadoEm(error)) ({ data, error } = await gravar({}));
-    if (error) {
-      // 23505 = índice único (telefone/contrato) -- outra importação gravou o mesmo cliente entre a leitura acima e este
-      // insert: é duplicata, não erro.
-      if (error.code === '23505') jaExistiam.push({ nome: n.item.nome, motivo: 'já cadastrado' });
-      else erros.push({ ...n.item, erro: error.message });
-      return;
-    }
-    registrarCriado(n, data.id);
-  };
-
-  const criadosComId = []; // { nome, id } -- para associar PDF/Pix pendentes depois
-  for (let i = 0; i < novos.length; i += 100) {
-    const bloco = novos.slice(i, i + 100);
-    const agora = new Date().toISOString();
-    const tentar = (extra) => supabase.from('clientes').insert(bloco.map((n) => linhaDe(n, extra))).select('id, telefone');
-    let { data, error } = await tentar({ importado_em: agora });
-    if (faltaColunaImportadoEm(error)) ({ data, error } = await tentar({}));
-    if (error) {
-      for (const n of bloco) {
-        await gravarUm(n);
-      }
-    } else {
-      const idPorTelefone = new Map((data || []).map((r) => [r.telefone, r.id]));
-      for (const n of bloco) {
-        const id = idPorTelefone.get(n.telefone);
-        if (id) registrarCriado(n, id);
-        else erros.push({ ...n.item, erro: 'não foi possível confirmar a gravação' });
-      }
-    }
-  }
-  for (const c of criados) criadosComId.push({ nome: c.nome, id: c.cliente_id });
+  const erros = resultados.filter((r) => r.erro).map((r) => ({ ...r.item, erro: r.erro }));
+  const jaExistiam = resultados.filter((r) => !r.criado && r.cliente_id && !r.erro).map((r) => ({ nome: r.item.nome, motivo: r.motivo }));
+  const criadosComId = resultados.filter((r) => r.criado).map((r) => ({ nome: r.item.nome, id: r.cliente_id }));
 
   // Mesmo comportamento do cadastro manual (POST /) -- ver comentário lá. [2026-12] Só vale a pena procurar se o
   // operador tem PDF avulso ou Pix pendente esperando (caso raro): sem isso, eram 2 consultas por cliente criado.
@@ -215,12 +143,15 @@ router.post('/importar-lista', limiteSensivel, async (req, res) => {
   }
 
   res.status(201).json({
-    criados: criados.length,
-    ja_existiam: jaExistiam.length,
+    criados: totalCriados,
+    ja_existiam: totalJaExistiam,
     // Só uma amostra -- a lista inteira pode ter milhares de linhas.
     ja_existiam_amostra: jaExistiam.slice(0, 20),
     erros,
     total: itens.length,
+    // [2026-12] id do cliente de cada linha (novo OU já cadastrado), na ordem enviada: o Disparo usa direto, sem
+    // recarregar a carteira inteira só para descobrir ids.
+    clientes: resultados.map((r) => ({ telefone: r.telefone, cliente_id: r.cliente_id, criado: r.criado })),
   });
 });
 
@@ -343,7 +274,7 @@ router.post('/importar-pagos', limiteSensivel, async (req, res) => {
 // disparos.tsx), e o operador segue o fluxo normal (mensagem/variações/
 // agendamento) a partir daí.
 router.post('/identificar-lista', limiteSensivel, async (req, res) => {
-  const { texto } = req.body || {};
+  const { texto, cadastrar_novos: cadastrarNovos } = req.body || {};
   if (!texto || typeof texto !== 'string' || !texto.trim()) {
     return res.status(400).json({ error: 'Cole a lista de clientes no campo "texto"' });
   }
@@ -383,13 +314,112 @@ router.post('/identificar-lista', limiteSensivel, async (req, res) => {
     incluirTodosOsAmbiguos: true,
   });
 
+  // [2026-12] `cadastrar_novos`: quem foi colado e NÃO está cadastrado é cadastrado agora (com os dados da própria lista: nome,
+  // telefone(s), contrato, valor, prazo...) e entra no lote -- "a mesma lista que uso para subir os clientes". Telefone/contrato
+  // que já existam em outro cadastro não duplicam: usa o cadastro existente. Bloco sem telefone na lista não dá para cadastrar:
+  // fica em `nao_encontrados`.
+  let criados = 0;
+  let aindaNaoEncontrados = naoEncontrados;
+  const errosCadastro = [];
+  if (cadastrarNovos === true && naoEncontrados.length) {
+    const faltam = new Set(naoEncontrados);
+    const { itens: linhas } = parseListaClientes(texto);
+    const itensNovos = linhas.filter((l) => faltam.has(l.nome));
+    if (itensNovos.length) {
+      const { resultados, criados: n } = await cadastrarOuLocalizar({
+        supabase, usuarioId, itens: itensNovos, existentes: clientes, variantes: true,
+      });
+      criados = n;
+      const vistos = new Set(encontrados.map((e) => e.cliente_id));
+      const resolvidos = new Set();
+      for (const r of resultados) {
+        if (r.erro) {
+          errosCadastro.push({ nome: r.item.nome, erro: r.erro });
+          continue;
+        }
+        resolvidos.add(r.item.nome);
+        if (!r.cliente_id || vistos.has(r.cliente_id)) continue;
+        vistos.add(r.cliente_id);
+        encontrados.push({
+          nome_colado: r.item.nome,
+          cliente_id: r.cliente_id,
+          cliente_nome: r.criado ? r.item.nome : (clientes.find((c) => c.id === r.cliente_id)?.nome ?? r.item.nome),
+          cliente_telefone: r.telefone,
+          ...(r.criado ? { novo: true } : {}),
+        });
+      }
+      aindaNaoEncontrados = naoEncontrados.filter((nome) => !resolvidos.has(nome));
+    }
+  }
+
   res.json({
     total_colados: pares.length,
     encontrados,
-    nao_encontrados: naoEncontrados,
+    nao_encontrados: aindaNaoEncontrados,
     ambiguos,
+    cadastrados: criados,
+    erros_cadastro: errosCadastro,
   });
 });
+
+// [2026-12] "Colar números" no Disparo: cada número vira um cliente da carteira de cobrança -- o que já existe (mesmo telefone,
+// com ou sem o 9º dígito) é só localizado; o que não existe é cadastrado na hora (nome provisório "Cliente (11) 99999-9999",
+// que o operador corrige depois na tela Clientes). Devolve os ids para o front montar o lote de clientes normalmente.
+router.post('/resolver-telefones', limiteSensivel, async (req, res) => {
+  const { telefones } = req.body || {};
+  if (!Array.isArray(telefones) && typeof telefones !== 'string') {
+    return res.status(400).json({ error: 'Campo "telefones" (lista) é obrigatório' });
+  }
+  const { validos, invalidos, repetidos } = normalizarListaTelefones(telefones);
+  if (!validos.length) {
+    return res.status(400).json({ error: 'nenhum número válido na lista', invalidos: invalidos.slice(0, 50) });
+  }
+  if (validos.length > MAX_TELEFONES_AVULSOS) {
+    return res.status(400).json({ error: `lista grande demais (${validos.length} números, limite ${MAX_TELEFONES_AVULSOS}). Divida em partes.` });
+  }
+  const usuarioId = req.user.id;
+
+  // Só os telefones da lista (e suas variantes com/sem 9º dígito): não baixa a carteira inteira por causa de uma colagem.
+  const procurados = [...new Set(validos.flatMap((t) => normalizarVariantes(t)))];
+  const existentes = [];
+  for (let i = 0; i < procurados.length; i += 100) {
+    const { data, error } = await supabase
+      .from('clientes').select('id, nome, telefone, numero_contrato')
+      .eq('usuario_id', usuarioId).eq('campanha', 'cobranca').in('telefone', procurados.slice(i, i + 100));
+    if (error) return res.status(500).json({ error: error.message });
+    existentes.push(...(data || []));
+  }
+  const nomePorId = new Map(existentes.map((c) => [c.id, c.nome]));
+
+  const { resultados, criados } = await cadastrarOuLocalizar({
+    supabase,
+    usuarioId,
+    itens: validos.map((numero) => ({ nome: `Cliente ${formatarTelefoneBr(numero)}`, numero })),
+    existentes,
+    variantes: true,
+  });
+  const itens = [];
+  const erros = [];
+  const vistos = new Set();
+  for (const r of resultados) {
+    if (r.erro || !r.cliente_id) {
+      erros.push({ telefone: r.telefone, erro: r.erro ?? 'não foi possível cadastrar' });
+      continue;
+    }
+    if (vistos.has(r.cliente_id)) continue; // dois números (com/sem 9) do mesmo cadastro
+    vistos.add(r.cliente_id);
+    itens.push({ cliente_id: r.cliente_id, telefone: r.telefone, nome: r.criado ? r.item.nome : (nomePorId.get(r.cliente_id) ?? r.item.nome), criado: r.criado });
+  }
+  res.json({ itens, criados, existentes: itens.length - criados, invalidos: invalidos.slice(0, 50), total_invalidos: invalidos.length, repetidos, erros });
+});
+
+// "5511999999999" -> "(11) 99999-9999" (nome provisório de cliente cadastrado só pelo número).
+function formatarTelefoneBr(tel) {
+  const d = String(tel).replace(/^55/, '');
+  if (d.length === 11) return `(${d.slice(0, 2)}) ${d.slice(2, 7)}-${d.slice(7)}`;
+  if (d.length === 10) return `(${d.slice(0, 2)}) ${d.slice(2, 6)}-${d.slice(6)}`;
+  return tel;
+}
 
 // [CRÍTICO] "Rodar verificação" de vencimento -- varre os PDFs já anexados
 // (`pdf_path`) e tenta achar a data de vencimento real impressa no boleto

@@ -62,6 +62,8 @@ const temAlternativos = (a) => a.telefones.length > 0 || a.emails.length > 0;
 //  | { acao: 'atualizar', cliente, campos, camposFatura, conflitos }
 // `campos` = colunas comuns; `camposFatura` = valor/vencimento (gravados via propagarDadosFatura,
 // que espelha no grupo de números vinculados).
+const STATUS_RENOVA_MS = 6 * 60 * 60 * 1000;
+
 export function planejarSync({ usuarioId, fatura, escolha, agora }) {
   if (escolha.tipo === 'ambiguo') return { acao: 'pendente', motivo: 'alvo_ambiguo' };
 
@@ -110,7 +112,11 @@ export function planejarSync({ usuarioId, fatura, escolha, agora }) {
   }
 
   const conflitos = [];
-  const campos = { ...status };
+  // [2026-12] Mesmo status e carimbo recente => não regrava (a extensão reenvia a ficha toda hora; era um UPDATE à toa).
+  // `ennychat_status_em` é renovado só a cada STATUS_RENOVA_MS, o bastante para a fila de pendências continuar ordenada.
+  const statusIgual = c.ennychat_status === fatura.status_operador && c.ennychat_status_em
+    && Date.parse(agora) - Date.parse(c.ennychat_status_em) < STATUS_RENOVA_MS;
+  const campos = statusIgual ? {} : { ...status };
   const camposFatura = {};
   const preencher = (alvo, coluna, novo) => {
     if (vazio(novo)) return;

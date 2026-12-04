@@ -18,3 +18,15 @@ export async function buscarTodos(montarQuery, { maxLinhas = 200000 } = {}) {
   }
   return { data: linhas, error: null };
 }
+
+// [2026-12] `.in('coluna', ids)` manda os ids na URL: acima de ~150 uuids o PostgREST recusa (414/400). Este helper
+// quebra a lista em blocos e junta os resultados. `consulta(bloco)` devolve { data, error }.
+export async function emBlocos(ids, consulta, { tamanho = 100 } = {}) {
+  const linhas = [];
+  for (let i = 0; i < ids.length; i += tamanho) {
+    const { data, error } = await consulta(ids.slice(i, i + tamanho));
+    if (error) return { data: null, error };
+    linhas.push(...(data || []));
+  }
+  return { data: linhas, error: null };
+}

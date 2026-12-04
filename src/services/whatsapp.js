@@ -1,4 +1,4 @@
-import makeWASocket, { DisconnectReason } from '@whiskeysockets/baileys';
+import makeWASocket, { DisconnectReason, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import QRCode from 'qrcode';
@@ -128,7 +128,9 @@ export async function conectarUsuario(usuarioId, slot = SLOT_PADRAO) {
   estado.clearAuthState = clearState;
 
   const sock = makeWASocket({
-    auth: state,
+    // [2026-12] Cache em memória das chaves de criptografia (recomendado pelo Baileys): sem ele CADA leitura de chave
+    // era uma ida ao Supabase (dezenas por mensagem enviada/recebida).
+    auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
     logger,
     printQRInTerminal: false,
     // Default (60s) é curto pra latência Render <-> WhatsApp -- foi o que estourou

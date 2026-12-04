@@ -1,5 +1,8 @@
 import { Router } from 'express';
 import { supabase } from '../lib/supabase.js';
+import { chamarRpc } from '../lib/consultasAgregadas.js';
+import { cacheCurto } from '../lib/cacheCurto.js';
+import { buscarTodos } from '../lib/buscarTodos.js';
 
 const router = Router();
 
@@ -52,12 +55,15 @@ async function serieDisparosPorDia(usuarioId, dias = 7) {
   const inicioJanela = new Date(`${hojeSP}T00:00:00-03:00`);
   inicioJanela.setDate(inicioJanela.getDate() - (dias - 1));
 
-  const { data: itens, error } = await supabase
-    .from('envio_itens')
-    .select('enviado_em, envios!inner(usuario_id)')
-    .eq('envios.usuario_id', usuarioId)
-    .eq('status', 'enviado')
-    .gte('enviado_em', inicioJanela.toISOString());
+  const { data: itens, error } = await buscarTodos(() =>
+    supabase
+      .from('envio_itens')
+      .select('enviado_em, envios!inner(usuario_id)')
+      .eq('envios.usuario_id', usuarioId)
+      .eq('status', 'enviado')
+      .gte('enviado_em', inicioJanela.toISOString())
+      .order('id'),
+  );
   if (error) throw error;
 
   const porDia = {};
@@ -84,12 +90,15 @@ async function serieDisparosPorDia(usuarioId, dias = 7) {
 // grupo entra na conta, senão um cliente com 2 números contaria a fatura em
 // dobro.
 async function resumoValores(usuarioId) {
-  const { data, error } = await supabase
-    .from('clientes')
-    .select('valor')
-    .eq('usuario_id', usuarioId)
-    .is('cliente_principal_id', null)
-    .not('valor', 'is', null);
+  const { data, error } = await buscarTodos(() =>
+    supabase
+      .from('clientes')
+      .select('valor')
+      .eq('usuario_id', usuarioId)
+      .is('cliente_principal_id', null)
+      .not('valor', 'is', null)
+      .order('id'),
+  );
   if (error) throw error;
   const valores = (data || []).map((c) => Number(c.valor)).filter((v) => Number.isFinite(v));
   const total = valores.reduce((soma, v) => soma + v, 0);
@@ -97,61 +106,86 @@ async function resumoValores(usuarioId) {
   return { valor_medio: Number(media.toFixed(2)), valor_total: Number(total.toFixed(2)), faturas_com_valor: valores.length };
 }
 
+// [2026-12] Caminho antigo (9 contagens + downloads de linhas). Só roda se a função SQL dashboard_resumo
+// (migration-35) ainda não existir no banco.
+async function montarResumoLegado(usuarioId) {
+  const inicioHoje = inicioDoDiaBR();
+
+  const [
+    clientes,
+    faturas,
+    disparosHoje,
+    enviados,
+    entregues,
+    lidos,
+    falhas,
+    numerosInvalidos,
+    pendentes,
+    valores,
+    serieDisparos,
+  ] = await Promise.all([
+    // [2026-08] "Clientes" conta pessoas, não números -- um cliente com 2+
+    // números vinculados (ver migration-15) é 1 linha principal
+    // (cliente_principal_id nulo) + N linhas espelho, então só a principal
+    // entra na conta pra não contar a mesma pessoa 2x.
+    contar('clientes', usuarioId, { cliente_principal_id: { op: 'is_null' } }),
+    // [2026-08] pdf_url é coluna deprecated e não é mais gravada (bucket
+    // privado, ver migration-12) -- o filtro certo pra "cliente tem PDF" é
+    // pdf_path, que continua sendo a fonte da verdade. Mesma lógica de
+    // "só a principal" acima -- o PDF é espelhado pro grupo inteiro
+    // (faturaPropagacao.js), então contar toda linha duplicaria a fatura.
+    contar('clientes', usuarioId, { pdf_path: { op: 'not_null' }, cliente_principal_id: { op: 'is_null' } }),
+    contar('envio_itens', usuarioId, { enviado_em: { op: 'gte', valor: inicioHoje } }, { viaEnvios: true }),
+    contar('envio_itens', usuarioId, { status: 'enviado' }, { viaEnvios: true }),
+    contar('envio_itens', usuarioId, { status_entrega: { op: 'in', valores: ['entregue', 'lido'] } }, { viaEnvios: true }),
+    contar('envio_itens', usuarioId, { status_entrega: 'lido' }, { viaEnvios: true }),
+    contar('envio_itens', usuarioId, { status: 'erro' }, { viaEnvios: true }),
+    contar('envio_itens', usuarioId, { status: 'numero_invalido' }, { viaEnvios: true }),
+    contar('envio_itens', usuarioId, { status: 'pendente' }, { viaEnvios: true }),
+    resumoValores(usuarioId),
+    serieDisparosPorDia(usuarioId, 7),
+  ]);
+
+  return {
+    clientes,
+    faturas,
+    disparos_hoje: disparosHoje,
+    enviados,
+    entregues,
+    lidos,
+    falhas,
+    numeros_invalidos: numerosInvalidos,
+    pendentes,
+    ...valores,
+    serie_disparos_7dias: serieDisparos,
+  };
+}
+
+// Um único cálculo no banco (migration-35) em vez de 9 contagens + 2 downloads. Cache de 15s por operador:
+// o front chama ao abrir/voltar pra tela e várias abas somariam o mesmo custo.
+const TTL_DASHBOARD_MS = 15_000;
+const DIAS_SERIE = 7;
+
+async function montarResumo(usuarioId) {
+  const hojeSP = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(new Date());
+  const inicioJanela = new Date(`${hojeSP}T00:00:00-03:00`);
+  inicioJanela.setDate(inicioJanela.getDate() - (DIAS_SERIE - 1));
+  const rpc = await chamarRpc('dashboard_resumo', {
+    p_usuario: usuarioId,
+    p_inicio_hoje: inicioDoDiaBR(),
+    p_inicio_janela: inicioJanela.toISOString(),
+    p_dias: DIAS_SERIE,
+  });
+  if (!rpc.indisponivel && rpc.data) return rpc.data;
+  return montarResumoLegado(usuarioId);
+}
+
 router.get('/resumo', async (req, res) => {
   try {
-    const usuarioId = req.user.id;
-    const inicioHoje = inicioDoDiaBR();
-
-    const [
-      clientes,
-      faturas,
-      disparosHoje,
-      enviados,
-      entregues,
-      lidos,
-      falhas,
-      numerosInvalidos,
-      pendentes,
-      valores,
-      serieDisparos,
-    ] = await Promise.all([
-      // [2026-08] "Clientes" conta pessoas, não números -- um cliente com 2+
-      // números vinculados (ver migration-15) é 1 linha principal
-      // (cliente_principal_id nulo) + N linhas espelho, então só a principal
-      // entra na conta pra não contar a mesma pessoa 2x.
-      contar('clientes', usuarioId, { cliente_principal_id: { op: 'is_null' } }),
-      // [2026-08] pdf_url é coluna deprecated e não é mais gravada (bucket
-      // privado, ver migration-12) -- o filtro certo pra "cliente tem PDF" é
-      // pdf_path, que continua sendo a fonte da verdade. Mesma lógica de
-      // "só a principal" acima -- o PDF é espelhado pro grupo inteiro
-      // (faturaPropagacao.js), então contar toda linha duplicaria a fatura.
-      contar('clientes', usuarioId, { pdf_path: { op: 'not_null' }, cliente_principal_id: { op: 'is_null' } }),
-      contar('envio_itens', usuarioId, { enviado_em: { op: 'gte', valor: inicioHoje } }, { viaEnvios: true }),
-      contar('envio_itens', usuarioId, { status: 'enviado' }, { viaEnvios: true }),
-      contar('envio_itens', usuarioId, { status_entrega: { op: 'in', valores: ['entregue', 'lido'] } }, { viaEnvios: true }),
-      contar('envio_itens', usuarioId, { status_entrega: 'lido' }, { viaEnvios: true }),
-      contar('envio_itens', usuarioId, { status: 'erro' }, { viaEnvios: true }),
-      contar('envio_itens', usuarioId, { status: 'numero_invalido' }, { viaEnvios: true }),
-      contar('envio_itens', usuarioId, { status: 'pendente' }, { viaEnvios: true }),
-      resumoValores(usuarioId),
-      serieDisparosPorDia(usuarioId, 7),
-    ]);
-
-    res.json({
-      clientes,
-      faturas,
-      disparos_hoje: disparosHoje,
-      enviados,
-      entregues,
-      lidos,
-      falhas,
-      numeros_invalidos: numerosInvalidos,
-      pendentes,
-      ...valores,
-      serie_disparos_7dias: serieDisparos,
-    });
+    res.json(await cacheCurto(`dashboard:${req.user.id}`, TTL_DASHBOARD_MS, () => montarResumo(req.user.id)));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[dashboard] erro:', err.message);
+    res.status(500).json({ error: 'Não foi possível carregar o dashboard agora.' });
   }
 });
 

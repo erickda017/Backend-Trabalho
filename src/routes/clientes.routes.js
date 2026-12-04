@@ -19,6 +19,7 @@ import { comTratamentoDeErroUpload } from '../lib/uploadComTratamentoDeErro.js';
 import { limiteSensivel, limiteImportacaoArquivo } from '../lib/rateLimit.js';
 import { armazenamento } from '../lib/armazenamento.js';
 import { buscarTodos } from '../lib/buscarTodos.js';
+import { statsDisparoPorCliente, rpcAusente, marcarRpcAusente, erroDeFuncaoAusente } from '../lib/consultasAgregadas.js';
 import { criarIndiceDuplicados } from '../lib/duplicadosImportacao.js';
 
 const router = Router();
@@ -123,60 +124,94 @@ router.post('/importar-lista', limiteSensivel, async (req, res) => {
   if (existentesError) return res.status(500).json({ error: existentesError.message });
   const indice = criarIndiceDuplicados(existentes);
 
+  // Valida e separa duplicatas primeiro (tudo em memória); só o que é novo vai pro banco.
+  const novos = [];
   for (const item of itens) {
     const telefoneNormalizado = normalizarTelefone(item?.numero);
     if (!item?.nome || !telefoneNormalizado) {
       erros.push({ ...item, erro: 'nome ou telefone inválido' });
       continue;
     }
-
     const motivoDuplicata = indice.motivo(telefoneNormalizado, item.numero_contrato);
     if (motivoDuplicata) {
       jaExistiam.push({ nome: item.nome, motivo: motivoDuplicata });
       continue;
     }
-
-    // `campanha` fica no default ('cobranca') -- este fluxo nunca grava a
-    // carteira de Ativação Chip. `importado_em` (migration-29) marca a data da
-    // importação; se a migration ainda não rodou, a coluna não existe e o
-    // PostgREST recusa o insert inteiro -- aí regrava sem ela.
-    const gravar = (extra) =>
-      supabase
-        .from('clientes')
-        .insert({
-          usuario_id: req.user.id,
-          nome: item.nome,
-          telefone: telefoneNormalizado,
-          valor: item.valor ?? null,
-          tipo_fatura: item.tipo_fatura ?? null,
-          data_prazo: item.data_prazo ?? null,
-          numero_contrato: item.numero_contrato ?? null,
-          data_contrato: item.data_contrato ?? null,
-          ...extra,
-        })
-        .select('id')
-        .single();
-    let { data, error } = await gravar({ importado_em: new Date().toISOString() });
-    if (error && (error.code === 'PGRST204' || error.code === '42703' || /importado_em/.test(error.message || ''))) {
-      ({ data, error } = await gravar({}));
-    }
-
-    if (error) {
-      // 23505 = índice único (telefone/contrato) -- outra importação gravou o
-      // mesmo cliente entre a leitura acima e este insert: é duplicata, não erro.
-      if (error.code === '23505') {
-        jaExistiam.push({ nome: item.nome, motivo: 'já cadastrado' });
-      } else {
-        erros.push({ ...item, erro: error.message });
-      }
-      continue;
-    }
+    // O mesmo telefone/contrato repetido DENTRO da própria lista também é duplicata.
     indice.registrar(telefoneNormalizado, item.numero_contrato);
-    criados.push({ ...item, cliente_id: data.id });
+    novos.push({ item, telefone: telefoneNormalizado });
+  }
 
-    // Mesmo comportamento do cadastro manual (POST /) -- ver comentário lá.
-    await associarPendentesAoCliente(data.id, item.nome, req.user.id);
-    await associarPixPendenteAoCliente(data.id, item.nome, req.user.id);
+  // `campanha` fica no default ('cobranca') -- este fluxo nunca grava a carteira de Ativação Chip. `importado_em`
+  // (migration-29) marca a data da importação; se a migration ainda não rodou, a coluna não existe e o PostgREST
+  // recusa o insert inteiro -- aí regrava sem ela.
+  const linhaDe = ({ item, telefone }, extra) => ({
+    usuario_id: req.user.id,
+    nome: item.nome,
+    telefone,
+    valor: item.valor ?? null,
+    tipo_fatura: item.tipo_fatura ?? null,
+    data_prazo: item.data_prazo ?? null,
+    numero_contrato: item.numero_contrato ?? null,
+    data_contrato: item.data_contrato ?? null,
+    ...extra,
+  });
+  const faltaColunaImportadoEm = (error) =>
+    error && (error.code === 'PGRST204' || error.code === '42703' || /importado_em/.test(error.message || ''));
+
+  // [2026-12] Inserção em lotes de 100 (antes: 1 insert + 2 consultas de associação POR cliente, em série -- até 3000 idas
+  // ao banco numa importação de 1000). Lote que falhar (duplicata concorrente, dado ruim) cai no insert linha a linha.
+  const registrarCriado = ({ item }, id) => criados.push({ ...item, cliente_id: id });
+  const gravarUm = async (n) => {
+    const gravar = (extra) => supabase.from('clientes').insert(linhaDe(n, extra)).select('id').single();
+    let { data, error } = await gravar({ importado_em: new Date().toISOString() });
+    if (faltaColunaImportadoEm(error)) ({ data, error } = await gravar({}));
+    if (error) {
+      // 23505 = índice único (telefone/contrato) -- outra importação gravou o mesmo cliente entre a leitura acima e este
+      // insert: é duplicata, não erro.
+      if (error.code === '23505') jaExistiam.push({ nome: n.item.nome, motivo: 'já cadastrado' });
+      else erros.push({ ...n.item, erro: error.message });
+      return;
+    }
+    registrarCriado(n, data.id);
+  };
+
+  const criadosComId = []; // { nome, id } -- para associar PDF/Pix pendentes depois
+  for (let i = 0; i < novos.length; i += 100) {
+    const bloco = novos.slice(i, i + 100);
+    const agora = new Date().toISOString();
+    const tentar = (extra) => supabase.from('clientes').insert(bloco.map((n) => linhaDe(n, extra))).select('id, telefone');
+    let { data, error } = await tentar({ importado_em: agora });
+    if (faltaColunaImportadoEm(error)) ({ data, error } = await tentar({}));
+    if (error) {
+      for (const n of bloco) {
+        await gravarUm(n);
+      }
+    } else {
+      const idPorTelefone = new Map((data || []).map((r) => [r.telefone, r.id]));
+      for (const n of bloco) {
+        const id = idPorTelefone.get(n.telefone);
+        if (id) registrarCriado(n, id);
+        else erros.push({ ...n.item, erro: 'não foi possível confirmar a gravação' });
+      }
+    }
+  }
+  for (const c of criados) criadosComId.push({ nome: c.nome, id: c.cliente_id });
+
+  // Mesmo comportamento do cadastro manual (POST /) -- ver comentário lá. [2026-12] Só vale a pena procurar se o
+  // operador tem PDF avulso ou Pix pendente esperando (caso raro): sem isso, eram 2 consultas por cliente criado.
+  if (criadosComId.length) {
+    const [pend, pixPend] = await Promise.all([
+      supabase.from('faturas_pendentes').select('id', { count: 'exact', head: true }).eq('usuario_id', req.user.id),
+      supabase.from('pix_extracoes').select('id', { count: 'exact', head: true }).eq('usuario_id', req.user.id).is('cliente_id', null),
+    ]);
+    // Em caso de erro na checagem, assume que pode ter (comportamento antigo).
+    const temPdfPendente = pend.error ? true : (pend.count ?? 0) > 0;
+    const temPixPendente = pixPend.error ? true : (pixPend.count ?? 0) > 0;
+    for (const c of criadosComId) {
+      if (temPdfPendente) await associarPendentesAoCliente(c.id, c.nome, req.user.id);
+      if (temPixPendente) await associarPixPendenteAoCliente(c.id, c.nome, req.user.id);
+    }
   }
 
   res.status(201).json({
@@ -225,7 +260,7 @@ router.post('/importar-pagos', limiteSensivel, async (req, res) => {
   // motivo real pra reprocessar 2x).
   const vistosDedup = new Set();
   const pares = paresColados.filter((p) => {
-    const chave = `${p.nome} ${p.numero_contrato ?? ''}`;
+    const chave = `${p.nome}\u0000${p.numero_contrato ?? ''}`;
     if (vistosDedup.has(chave)) return false;
     vistosDedup.add(chave);
     return true;
@@ -382,90 +417,90 @@ router.get('/', async (req, res) => {
   // parâmetro). A tela de Ativação Chip passa ?campanha=chip_ativacao.
   const campanha = req.query.campanha === 'chip_ativacao' ? 'chip_ativacao' : 'cobranca';
 
-  let query = supabase
-    .from('clientes')
-    .select('*, cliente_tags(tags(id, nome, cor))', { count: 'exact' })
-    .eq('usuario_id', req.user.id)
-    .eq('campanha', campanha)
-    .order('nome');
+  // [2026-12] Filtro "recebeu disparo": o banco resolve (função clientes_por_disparo, migration-35, devolve SETOF clientes
+  // e aceita os mesmos filtros/ordem/paginação). Antes montava listas de até 20 mil ids de lotes e de clientes e as mandava
+  // na URL do `.in()` -- estourava o limite e truncava em 1000. Sem a migration, cai no caminho antigo.
+  const filtroDisparo = recebeu_disparo === 'true' || recebeu_disparo === 'false';
+  const campos = '*, cliente_tags(tags(id, nome, cor))';
+  const montarBase = (viaRpc) =>
+    viaRpc
+      ? supabase
+          .rpc('clientes_por_disparo', { p_usuario: req.user.id, p_recebeu: recebeu_disparo === 'true' }, { count: 'exact' })
+          .select(campos)
+          .eq('campanha', campanha)
+          .order('nome')
+      : supabase.from('clientes').select(campos, { count: 'exact' }).eq('usuario_id', req.user.id).eq('campanha', campanha).order('nome');
 
-  if (busca) {
-    const buscaEscapada = escaparFiltroPostgrest(busca);
-    query = query.or(`nome.ilike.%${buscaEscapada}%,telefone.ilike.%${buscaEscapada}%`);
-  }
-  if (com_pix === 'true' || com_pix === '1') query = query.not('pix_code', 'is', null);
-  if (sem_pix === 'true' || sem_pix === '1') query = query.is('pix_code', null);
-  // com_pdf/sem_pdf: usado pela "rodar verificação" do Extrator de Pix, que
-  // busca quem tem PDF mas ainda não tem Pix (ver routes/pix.tsx).
-  if (com_pdf === 'true' || com_pdf === '1') query = query.not('pdf_path', 'is', null);
-  if (sem_pdf === 'true' || sem_pdf === '1') query = query.is('pdf_path', null);
-  // [2026-08] SAFRAS: filtro por mês/ano de prazo ('YYYY-MM', ver
-  // migration-19-safras-faturas.sql) e por tipo de fatura (FPD/SPD) -- usado
-  // pela tela /safras pra listar quem compõe uma safra específica.
-  if (safra) query = query.eq('safra', safra);
-  if (tipo_fatura === 'FPD' || tipo_fatura === 'SPD') query = query.eq('tipo_fatura', tipo_fatura);
-
-  // [2026-09] Filtro por DATA DE CADASTRO (`created_at`, timestamptz) --
-  // usado pela Ativação Chip (lista paginada no servidor, ver
-  // routes/ativacao-chip.index.tsx no front). A tela de Clientes normal
-  // (cobrança) carrega a carteira inteira e filtra em memória, então não
-  // precisa passar isso aqui -- mas o filtro é genérico, funciona pras duas
-  // campanhas. `cadastrado_de`/`cadastrado_ate` vêm sempre "YYYY-MM-DD" (de
-  // um `<input type="date">`); Brasil não observa horário de verão desde
-  // 2019 (mesma premissa fixa de -03:00 usada em dispatchQueue.js), então dá
-  // pra montar o início/fim do dia nesse fuso direto, sem depender de Intl.
+  // Filtros comuns às duas formas de montar a query (com ou sem a função do banco).
   const REGEX_DATA_ISO = /^\d{4}-\d{2}-\d{2}$/;
-  if (cadastrado_de && REGEX_DATA_ISO.test(cadastrado_de)) {
-    query = query.gte('created_at', `${cadastrado_de}T00:00:00-03:00`);
-  }
-  if (cadastrado_ate && REGEX_DATA_ISO.test(cadastrado_ate)) {
-    query = query.lte('created_at', `${cadastrado_ate}T23:59:59.999-03:00`);
-  }
+  const aplicarFiltros = (q) => {
+    if (busca) {
+      const buscaEscapada = escaparFiltroPostgrest(busca);
+      q = q.or(`nome.ilike.%${buscaEscapada}%,telefone.ilike.%${buscaEscapada}%`);
+    }
+    if (com_pix === 'true' || com_pix === '1') q = q.not('pix_code', 'is', null);
+    if (sem_pix === 'true' || sem_pix === '1') q = q.is('pix_code', null);
+    // com_pdf/sem_pdf: usado pela "rodar verificação" do Extrator de Pix, que
+    // busca quem tem PDF mas ainda não tem Pix (ver routes/pix.tsx).
+    if (com_pdf === 'true' || com_pdf === '1') q = q.not('pdf_path', 'is', null);
+    if (sem_pdf === 'true' || sem_pdf === '1') q = q.is('pdf_path', null);
+    // [2026-08] SAFRAS: filtro por mês/ano de prazo ('YYYY-MM', ver
+    // migration-19-safras-faturas.sql) e por tipo de fatura (FPD/SPD) -- usado
+    // pela tela /safras pra listar quem compõe uma safra específica.
+    if (safra) q = q.eq('safra', safra);
+    if (tipo_fatura === 'FPD' || tipo_fatura === 'SPD') q = q.eq('tipo_fatura', tipo_fatura);
+    // [2026-09] Filtro por DATA DE CADASTRO (`created_at`, timestamptz) --
+    // usado pela Ativação Chip (lista paginada no servidor). `cadastrado_de`/
+    // `cadastrado_ate` vêm sempre "YYYY-MM-DD" (de um `<input type="date">`);
+    // Brasil não observa horário de verão desde 2019 (mesma premissa fixa de
+    // -03:00 usada em dispatchQueue.js).
+    if (cadastrado_de && REGEX_DATA_ISO.test(cadastrado_de)) q = q.gte('created_at', `${cadastrado_de}T00:00:00-03:00`);
+    if (cadastrado_ate && REGEX_DATA_ISO.test(cadastrado_ate)) q = q.lte('created_at', `${cadastrado_ate}T23:59:59.999-03:00`);
+    return q;
+  };
 
+  // Filtro por tag: cliente_tags não tem usuario_id próprio, mas a query principal já restringe o dono
+  // (`usuario_id`), então um cliente_id de outro usuário que aparecesse aqui não vazaria.
   let clienteIdsPorTag = null;
   if (tag) {
-    // tags também são por usuário -- mas cliente_tags não tem usuario_id
-    // próprio (segue a referência via cliente_id -> clientes.usuario_id, já
-    // garantido pelo filtro acima na query principal). Aqui só filtramos
-    // pelas relações da tag em si; como a query principal já restringe
-    // `.eq('usuario_id', req.user.id)`, um cliente_id de outro usuário que
-    // por acaso aparecesse aqui não vazaria -- o `.in('id', ...)` abaixo só
-    // FILTRA, não ignora o filtro de dono já aplicado.
     const { data: relacoes, error: tagError } = await supabase.from('cliente_tags').select('cliente_id').eq('tag_id', tag);
     if (tagError) return res.status(500).json({ error: tagError.message });
     clienteIdsPorTag = (relacoes || []).map((r) => r.cliente_id);
-    if (!clienteIdsPorTag.length) return res.json([]);
-    query = query.in('id', clienteIdsPorTag);
+    if (!clienteIdsPorTag.length) return res.json({ itens: [], total: 0 });
   }
 
-  // [2026-08] "Quantos disparos cada cliente recebeu" -- filtro
-  // recebeu_disparo=true|false. Calculado a partir de envio_itens com
-  // status='enviado' (mensagem efetivamente enviada, não só agendada) em
-  // QUALQUER envio do usuário -- não só o mais recente, é o histórico
-  // completo. Igual ao filtro por tag acima, resolvemos o conjunto de IDs
-  // ANTES da query principal, pra paginação continuar correta.
-  if (recebeu_disparo === 'true' || recebeu_disparo === 'false') {
-    const { data: enviosDoUsuario } = await supabase.from('envios').select('id').eq('usuario_id', req.user.id).limit(20000);
-    const envioIdsDoUsuario = (enviosDoUsuario || []).map((e) => e.id);
-    let clienteIdsComDisparo = [];
-    if (envioIdsDoUsuario.length) {
-      const { data: itensEnviados } = await supabase
-        .from('envio_itens')
-        .select('cliente_id')
-        .in('envio_id', envioIdsDoUsuario)
-        .eq('status', 'enviado')
-        .limit(20000);
-      clienteIdsComDisparo = [...new Set((itensEnviados || []).map((i) => i.cliente_id).filter(Boolean))];
-    }
-    if (recebeu_disparo === 'true') {
-      if (!clienteIdsComDisparo.length) return res.json([]);
-      query = query.in('id', clienteIdsComDisparo);
-    } else {
-      if (clienteIdsComDisparo.length) query = query.not('id', 'in', `(${clienteIdsComDisparo.join(',')})`);
-    }
-  }
+  // Caminho antigo do filtro "recebeu disparo" (só roda sem a migration-35): resolve o conjunto de ids antes da query.
+  // Frágil (ids na URL, teto de 1000 linhas) -- por isso a função do banco existe.
+  const idsComDisparoLegado = async () => {
+    const { data: envios } = await supabase.from('envios').select('id').eq('usuario_id', req.user.id).limit(20000);
+    const envioIds = (envios || []).map((e) => e.id);
+    if (!envioIds.length) return [];
+    const { data: itens } = await supabase.from('envio_itens').select('cliente_id').in('envio_id', envioIds).eq('status', 'enviado').limit(20000);
+    return [...new Set((itens || []).map((i) => i.cliente_id).filter(Boolean))];
+  };
 
-  const { data, error, count } = await query.range(from, to);
+  const executar = async (viaRpc) => {
+    let q = montarBase(viaRpc);
+    q = aplicarFiltros(q);
+    if (clienteIdsPorTag) q = q.in('id', clienteIdsPorTag);
+    if (filtroDisparo && !viaRpc) {
+      const comDisparo = await idsComDisparoLegado();
+      if (recebeu_disparo === 'true') {
+        if (!comDisparo.length) return { data: [], count: 0, error: null };
+        q = q.in('id', comDisparo);
+      } else if (comDisparo.length) {
+        q = q.not('id', 'in', `(${comDisparo.join(',')})`);
+      }
+    }
+    return q.range(from, to);
+  };
+
+  let resultado = await executar(filtroDisparo && !rpcAusente('clientes_por_disparo'));
+  if (filtroDisparo && erroDeFuncaoAusente(resultado.error)) {
+    marcarRpcAusente('clientes_por_disparo');
+    resultado = await executar(false);
+  }
+  const { data, error, count } = resultado;
   if (error) return res.status(500).json({ error: error.message });
 
   const clientesBase = (data || []).map(achatarTags);
@@ -482,39 +517,17 @@ router.get('/', async (req, res) => {
   // cliente o item de `created_at` mais recente (qualquer status -- "último
   // envio" inclui erro/número inválido, não só sucesso).
   const idsDaPagina = clientesBase.map((c) => c.id);
-  let contagemPorCliente = {};
-  let ultimoEnvioPorCliente = {};
-  if (idsDaPagina.length) {
-    const { data: enviosDoUsuario } = await supabase.from('envios').select('id').eq('usuario_id', req.user.id).limit(20000);
-    const envioIdsDoUsuario = (enviosDoUsuario || []).map((e) => e.id);
-    if (envioIdsDoUsuario.length) {
-      const { data: itens } = await supabase
-        .from('envio_itens')
-        .select('cliente_id, status, status_entrega, enviado_em, created_at')
-        .in('envio_id', envioIdsDoUsuario)
-        .in('cliente_id', idsDaPagina)
-        .limit(20000);
-
-      for (const item of itens || []) {
-        if (item.status === 'enviado') {
-          contagemPorCliente[item.cliente_id] = (contagemPorCliente[item.cliente_id] || 0) + 1;
-        }
-        const atual = ultimoEnvioPorCliente[item.cliente_id];
-        if (!atual || item.created_at > atual.created_at) {
-          ultimoEnvioPorCliente[item.cliente_id] = item;
-        }
-      }
-    }
-  }
+  // [2026-12] Função do banco (migration-35) em vez de baixar os itens de TODOS os lotes do usuário; ver lib/consultasAgregadas.js.
+  const statsPorCliente = idsDaPagina.length ? await statsDisparoPorCliente(req.user.id, idsDaPagina) : new Map();
 
   const clientes = await clientesComSignedUrls(
     clientesBase.map((c) => {
-      const ultimo = ultimoEnvioPorCliente[c.id];
+      const st = statsPorCliente.get(c.id);
       return {
         ...c,
-        disparos_recebidos: contagemPorCliente[c.id] || 0,
-        ultimo_envio_em: ultimo ? ultimo.enviado_em || ultimo.created_at : null,
-        ultimo_envio_status: ultimo ? ultimo.status_entrega || ultimo.status : null,
+        disparos_recebidos: st?.enviados || 0,
+        ultimo_envio_em: st?.ultimo_em ?? null,
+        ultimo_envio_status: st?.ultimo_status ?? null,
       };
     }),
   );

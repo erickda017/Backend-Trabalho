@@ -106,6 +106,7 @@ function serializar(linha) {
     // operador conferir na hora, em vez de descobrir só depois que a linha não casou.
     codigo: linha.codigo ?? null,
     nome: linha.nome ?? null,
+    leitura_motivo: linha.leitura_motivo ?? null,
     erro: linha.erro,
     criado_em: linha.criado_em,
   };

@@ -67,6 +67,7 @@ export function serializarExtracaoPix(linha) {
     linha_digitavel: linha.linha_digitavel,
     codigo: linha.codigo ?? null,
     nome: linha.nome ?? null,
+    leitura_motivo: linha.leitura_motivo ?? null,
     erro: linha.erro,
     criado_em: linha.criado_em,
     origem: linha.origem || null,
@@ -77,13 +78,15 @@ export function serializarExtracaoPix(linha) {
 // resolvido, propaga o Pix/valor/vencimento/linha digitável pra ele (e pro
 // grupo, se houver números vinculados -- ver faturaPropagacao.js).
 // Texto curto vindo do navegador (OCR do cabeçalho) -- corta lixo/excesso.
+// Códigos de motivo da leitura (ex.: "vencimento_nao_lido;worker_falhou"): só letras/_/;/: e curto.
+const motivoCurto = (v) => (typeof v === 'string' && /^[a-z_;:]{1,120}$/.test(v) ? v : null);
 const textoCurto = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 120) : null);
 
 // `codigo` (= OS da planilha do supervisor) e `nome` (titular lido no
 // cabeçalho do PDF) ficam gravados MESMO SEM cliente cadastrado -- é o que
 // permite o supervisor preencher a planilha dele com Pix extraído por
 // qualquer operador (ver GET /supervisor/extracoes-pix).
-export async function persistirExtracaoPix({ usuarioId, arquivo, pixCopiaCola, valor, vencimento, linhaDigitavel, clienteId, codigo, nome, cpf, origem }) {
+export async function persistirExtracaoPix({ usuarioId, arquivo, pixCopiaCola, valor, vencimento, linhaDigitavel, clienteId, codigo, nome, cpf, leituraMotivo, origem }) {
   const nomeArquivo = typeof arquivo === 'string' && arquivo.trim() ? arquivo.trim() : 'boleto.pdf';
   const clienteResolvido = await resolverClientePix({ clienteId, arquivo: nomeArquivo, usuarioId });
 
@@ -100,12 +103,20 @@ export async function persistirExtracaoPix({ usuarioId, arquivo, pixCopiaCola, v
     nome: textoCurto(nome),
   };
   const gravar = (l) => supabase.from('pix_extracoes').insert(l).select('*, clientes(nome)').single();
-  // [2026-12] `cpf` (migration-36): se o banco ainda não tem a coluna, grava sem ela em vez de perder a extração.
-  const cpfGravar = cpfParaGravar(cpf);
-  let { data: extracao, error: insertError } = await gravar(cpfGravar ? { ...linha, cpf: cpfGravar } : linha);
-  if (insertError && cpfGravar && (insertError.code === 'PGRST204' || insertError.code === '42703' || /cpf/.test(insertError.message || ''))) {
-    logLimitado('pix-cpf-coluna', 'warn', '[pix] coluna pix_extracoes.cpf ausente (rode a migration-36); gravando sem o CPF.');
-    ({ data: extracao, error: insertError } = await gravar(linha));
+  // [2026-12] Colunas OPCIONAIS (migration-36 `cpf`, migration-37 `leitura_motivo`): se o banco ainda não as tem, grava sem
+  // elas em vez de perder a extração.
+  const opcionais = { cpf: cpfParaGravar(cpf), leitura_motivo: motivoCurto(leituraMotivo) };
+  let extras = Object.fromEntries(Object.entries(opcionais).filter(([, v]) => v));
+  let { data: extracao, error: insertError } = await gravar({ ...linha, ...extras });
+  for (let i = 0; i < 2 && insertError && Object.keys(extras).length; i++) {
+    const ausente = Object.keys(extras).find((c) => new RegExp(c).test(insertError.message || ''));
+    const colunaInexistente = insertError.code === 'PGRST204' || insertError.code === '42703' || ausente;
+    if (!colunaInexistente) break;
+    const sem = ausente ?? Object.keys(extras)[0];
+    logLimitado(`pix-coluna-${sem}`, 'warn', `[pix] coluna pix_extracoes.${sem} ausente (rode a migration correspondente); gravando sem ela.`);
+    const { [sem]: _omitida, ...resto } = extras;
+    extras = resto;
+    ({ data: extracao, error: insertError } = await gravar({ ...linha, ...extras }));
   }
 
   if (insertError) throw insertError;

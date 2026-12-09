@@ -102,6 +102,10 @@ function serializar(linha) {
     valor: linha.valor,
     vencimento: linha.vencimento,
     linha_digitavel: linha.linha_digitavel,
+    // [2026-12] O que foi LIDO do PDF e é a chave de casamento da planilha (Código = OS, vencimento): a tela mostra para o
+    // operador conferir na hora, em vez de descobrir só depois que a linha não casou.
+    codigo: linha.codigo ?? null,
+    nome: linha.nome ?? null,
     erro: linha.erro,
     criado_em: linha.criado_em,
   };

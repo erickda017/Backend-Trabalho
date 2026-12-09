@@ -55,7 +55,7 @@ test('aba por aba: progresso, soma do resumo, verificadas e envio SEM usuario_id
   assert.equal(t.resumo.puladas.length, 1);
   assert.match(t.mensagem, /2 Pix gravado/);
   assert.equal(chamadas[0].chave, CHAVE);
-  assert.deepEqual(Object.keys(chamadas[1].extracoes[0]).sort(), ['arquivo', 'codigo', 'nome', 'pix_code', 'vencimento']);
+  assert.deepEqual(Object.keys(chamadas[1].extracoes[0]).sort(), ['arquivo', 'codigo', 'cpf', 'nome', 'pix_code', 'vencimento']);
 });
 
 test('erro numa aba não para as outras; 1 nova tentativa em erro passageiro', async () => {

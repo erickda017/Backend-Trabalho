@@ -1,3 +1,4 @@
+import { extracoesParaPlanilha } from '../lib/extracoesPlanilha.js';
 import { Router } from 'express';
 import { supabase, urlsProxyArquivo } from '../lib/supabase.js';
 import { lerPaginacao } from '../lib/paginacao.js';
@@ -448,18 +449,9 @@ router.get('/indice-pix', async (req, res) => {
 // Mais recente primeiro: se a mesma fatura foi extraída 2x, vale a última.
 router.get('/extracoes-pix', async (req, res) => {
   try {
-    const { data, error } = await buscarTodos(() =>
-      supabase
-        .from('pix_extracoes')
-        .select('arquivo, nome, codigo, vencimento, pix_code, usuario_id, criado_em')
-        .not('codigo', 'is', null)
-        .not('pix_code', 'is', null)
-        .order('criado_em', { ascending: false })
-        .order('id', { ascending: true })
-    );
-    if (error) throw error;
+    const data = await extracoesParaPlanilha();
     const operadores = await mapaOperadores();
-    res.json((data || []).map((e) => ({ ...e, operador: operadores.get(e.usuario_id) || null })));
+    res.json(data.map((e) => ({ ...e, operador: operadores.get(e.usuario_id) || null })));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

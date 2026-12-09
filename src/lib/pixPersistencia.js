@@ -4,6 +4,7 @@ import { escaparFiltroPostgrest } from './filtros.js';
 import { propagarDadosFatura } from './faturaPropagacao.js';
 import { normalizarNomeArquivo, normalizarTexto } from './nomeMatch.js';
 import { logLimitado } from './log.js';
+import { cpfParaGravar } from './cpfPix.js';
 
 // Compartilhado entre boletos.routes.js (POST /salvar-pix, resultado vindo do
 // Cloudflare Worker no navegador) e pix.routes.js (POST /extrair-servidor,
@@ -82,26 +83,30 @@ const textoCurto = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0,
 // cabeçalho do PDF) ficam gravados MESMO SEM cliente cadastrado -- é o que
 // permite o supervisor preencher a planilha dele com Pix extraído por
 // qualquer operador (ver GET /supervisor/extracoes-pix).
-export async function persistirExtracaoPix({ usuarioId, arquivo, pixCopiaCola, valor, vencimento, linhaDigitavel, clienteId, codigo, nome, origem }) {
+export async function persistirExtracaoPix({ usuarioId, arquivo, pixCopiaCola, valor, vencimento, linhaDigitavel, clienteId, codigo, nome, cpf, origem }) {
   const nomeArquivo = typeof arquivo === 'string' && arquivo.trim() ? arquivo.trim() : 'boleto.pdf';
   const clienteResolvido = await resolverClientePix({ clienteId, arquivo: nomeArquivo, usuarioId });
 
-  const { data: extracao, error: insertError } = await supabase
-    .from('pix_extracoes')
-    .insert({
-      usuario_id: usuarioId,
-      arquivo: nomeArquivo,
-      cliente_id: clienteResolvido,
-      status: 'encontrado',
-      pix_code: pixCopiaCola,
-      valor: valor ?? null,
-      vencimento: vencimento ?? null,
-      linha_digitavel: linhaDigitavel ?? null,
-      codigo: textoCurto(codigo),
-      nome: textoCurto(nome),
-    })
-    .select('*, clientes(nome)')
-    .single();
+  const linha = {
+    usuario_id: usuarioId,
+    arquivo: nomeArquivo,
+    cliente_id: clienteResolvido,
+    status: 'encontrado',
+    pix_code: pixCopiaCola,
+    valor: valor ?? null,
+    vencimento: vencimento ?? null,
+    linha_digitavel: linhaDigitavel ?? null,
+    codigo: textoCurto(codigo),
+    nome: textoCurto(nome),
+  };
+  const gravar = (l) => supabase.from('pix_extracoes').insert(l).select('*, clientes(nome)').single();
+  // [2026-12] `cpf` (migration-36): se o banco ainda não tem a coluna, grava sem ela em vez de perder a extração.
+  const cpfGravar = cpfParaGravar(cpf);
+  let { data: extracao, error: insertError } = await gravar(cpfGravar ? { ...linha, cpf: cpfGravar } : linha);
+  if (insertError && cpfGravar && (insertError.code === 'PGRST204' || insertError.code === '42703' || /cpf/.test(insertError.message || ''))) {
+    logLimitado('pix-cpf-coluna', 'warn', '[pix] coluna pix_extracoes.cpf ausente (rode a migration-36); gravando sem o CPF.');
+    ({ data: extracao, error: insertError } = await gravar(linha));
+  }
 
   if (insertError) throw insertError;
 

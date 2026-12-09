@@ -28,10 +28,10 @@ const pixCopiaColaValido = isValidPixPayload;
 // autenticado.
 
 // POST /api/boletos/salvar-pix
-// Body: { pixCopiaCola, valor?, vencimento?, linhaDigitavel?, arquivo?, clienteId?, codigo?, nome?, cpf? }
+// Body: { pixCopiaCola, valor?, vencimento?, linhaDigitavel?, arquivo?, clienteId?, codigo?, nome?, cpf?, leituraMotivo? }
 router.post('/salvar-pix', async (req, res) => {
   const usuarioId = req.user.id;
-  const { pixCopiaCola, valor, vencimento, linhaDigitavel, arquivo, clienteId, codigo, nome, cpf } = req.body || {};
+  const { pixCopiaCola, valor, vencimento, linhaDigitavel, arquivo, clienteId, codigo, nome, cpf, leituraMotivo } = req.body || {};
 
   if (!pixCopiaColaValido(pixCopiaCola)) {
     return res.status(400).json({ error: 'pixCopiaCola ausente ou inválido (não parece um código Pix EMV válido)' });
@@ -49,6 +49,7 @@ router.post('/salvar-pix', async (req, res) => {
       codigo,
       nome,
       cpf,
+      leituraMotivo,
       origem: 'navegador',
     });
     res.status(201).json(resultado);

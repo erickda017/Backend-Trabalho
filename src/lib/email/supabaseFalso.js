@@ -28,6 +28,7 @@ export function criarSupabaseFalso({ tabelas = {}, restricoes = {}, tabelasAusen
       delete() { op = 'delete'; return q; },
       eq(c, v) { filtros.push((l) => l[c] === v); return q; },
       neq(c, v) { filtros.push((l) => l[c] !== v); return q; },
+      ilike(c, padrao) { const t = String(padrao).replace(/%/g, '').toLowerCase(); filtros.push((l) => String(l[c] ?? '').toLowerCase().includes(t)); return q; },
       in(c, vs) { filtros.push((l) => vs.includes(l[c])); return q; },
       is(c, v) { filtros.push((l) => (v === null ? l[c] == null : l[c] === v)); return q; },
       // "col.is.null,col.eq.valor" (qualquer uma casa). Só is/eq/neq: o que as rotas usam.

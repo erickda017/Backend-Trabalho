@@ -1,7 +1,6 @@
 import { Router } from 'express';
 import { descreverErro } from '../lib/redigir.js';
-import { supabase } from '../lib/supabase.js';
-import { buscarTodos } from '../lib/buscarTodos.js';
+import { extracoesParaPlanilha } from '../lib/extracoesPlanilha.js';
 import { limiteSensivel } from '../lib/rateLimit.js';
 import { configuracaoPlanilha, executarAtualizacao, novaTarefa } from '../lib/planilhaIntegracao.js';
 
@@ -18,19 +17,7 @@ const router = Router();
 
 let tarefaAtual = null;
 
-async function extracoesComCodigo() {
-  const { data, error } = await buscarTodos(() =>
-    supabase
-      .from('pix_extracoes')
-      .select('arquivo, nome, codigo, vencimento, pix_code, criado_em')
-      .not('codigo', 'is', null)
-      .not('pix_code', 'is', null)
-      .order('criado_em', { ascending: false })
-      .order('id', { ascending: true })
-  );
-  if (error) throw error;
-  return data || [];
-}
+const extracoesComCodigo = extracoesParaPlanilha;
 
 // POST /api/integracao/planilha/atualizar
 router.post('/atualizar', limiteSensivel, (req, res) => {

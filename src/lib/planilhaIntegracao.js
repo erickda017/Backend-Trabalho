@@ -36,7 +36,8 @@ export function configuracaoPlanilha(env = process.env) {
 
 // Só o que o script precisa pra casar -- nada de usuario_id/operador.
 function paraEnvio(e) {
-  return { codigo: e.codigo, vencimento: e.vencimento, nome: e.nome, arquivo: e.arquivo, pix_code: e.pix_code };
+  // [2026-12] `cpf` (só dígitos, pode ser parcial) casa planilhas sem coluna de nome.
+  return { codigo: e.codigo, vencimento: e.vencimento, nome: e.nome, arquivo: e.arquivo, pix_code: e.pix_code, cpf: e.cpf ?? null };
 }
 
 // 1 chamada ao script. Devolve { json } ou { erro, transitorio }.

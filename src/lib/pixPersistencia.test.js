@@ -10,6 +10,16 @@ const { persistirExtracaoPix } = await import('./pixPersistencia.js');
 const PIX = '00020101021226580014br.gov.bcb.pix0136123e4567-e89b-12d3-a456-4266554400005204000053039865802BR5909FULANO6008BRASILIA62070503***6304ABCD';
 const base = { usuarioId: 'u1', arquivo: 'FULANO.pdf', pixCopiaCola: PIX, vencimento: '10/11/2026', codigo: '010/022067040', nome: 'FULANO' };
 
+test('persistirExtracaoPix guarda o motivo com o erro real do OCR (letras, dígitos, _ : ;)', async () => {
+  const db = criarSupabaseFalso({ tabelas: { clientes: [], pix_extracoes: [] } });
+  __usarClienteDeTeste(db);
+  const motivo = 'codigo_e_vencimento_nao_lidos;ocr_local_indisponivel:failed_to_fetch_cdn_failed_to_fetch_404';
+  await persistirExtracaoPix({ ...base, leituraMotivo: motivo });
+  assert.equal(db.__dados.pix_extracoes[0].leitura_motivo, motivo);
+  await persistirExtracaoPix({ ...base, leituraMotivo: 'Texto <livre> com espaços' });
+  assert.equal(db.__dados.pix_extracoes[1].leitura_motivo, undefined, 'texto fora do formato é descartado');
+});
+
 test('persistirExtracaoPix grava cpf e leitura_motivo quando o banco tem as colunas', async () => {
   const db = criarSupabaseFalso({ tabelas: { clientes: [], pix_extracoes: [] } });
   __usarClienteDeTeste(db);

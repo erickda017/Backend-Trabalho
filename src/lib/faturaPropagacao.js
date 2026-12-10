@@ -1,4 +1,5 @@
 import { supabase } from './supabase.js';
+import { normalizarValor } from './valorMonetario.js';
 
 // ---------------------------------------------------------------------------
 // Cliente com 2+ números de WhatsApp -- ver migration-15. Cada número ainda é
@@ -71,6 +72,12 @@ export async function propagarDadosFatura(clienteId, usuarioId, dados) {
   const camposParaGravar = Object.fromEntries(
     Object.entries(dados || {}).filter(([chave, valor]) => CAMPOS_FATURA.includes(chave) && valor !== undefined),
   );
+  // `valor` é numeric no banco: "100,20" (formato do boleto) vira "100.20"; texto que não é valor é descartado (ver lib/valorMonetario.js).
+  if ('valor' in camposParaGravar) {
+    const valor = normalizarValor(camposParaGravar.valor);
+    if (valor === undefined) delete camposParaGravar.valor;
+    else camposParaGravar.valor = valor;
+  }
   if (!Object.keys(camposParaGravar).length) return { data: null, error: null };
 
   const principalId = await resolverPrincipalId(clienteId, usuarioId);

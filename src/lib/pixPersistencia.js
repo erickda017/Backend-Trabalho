@@ -79,7 +79,7 @@ export function serializarExtracaoPix(linha) {
 // grupo, se houver números vinculados -- ver faturaPropagacao.js).
 // Texto curto vindo do navegador (OCR do cabeçalho) -- corta lixo/excesso.
 // Códigos de motivo da leitura (ex.: "vencimento_nao_lido;worker_falhou"): só letras/_/;/: e curto.
-const motivoCurto = (v) => (typeof v === 'string' && /^[a-z_;:]{1,120}$/.test(v) ? v : null);
+const motivoCurto = (v) => (typeof v === 'string' && /^[a-z0-9_;:]{1,160}$/.test(v) ? v : null);
 const textoCurto = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 120) : null);
 
 // `codigo` (= OS da planilha do supervisor) e `nome` (titular lido no
